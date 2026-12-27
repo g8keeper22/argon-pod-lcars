@@ -33,6 +33,8 @@ def _parse_utc(value):
 
 
 def fetch_next_pass():
+    if config.LATITUDE is None or config.LONGITUDE is None:
+        return None
     try:
         # IMPORTANT: no altitude in the path.
         url = (

@@ -1,10 +1,9 @@
+"""Pi-hole daily totals and 24-hour query activity."""
 import datetime
+import math
+
+import pygame
 import lcars_theme as t
-
-
-def _kv(surface, x, y, w, label, value, value_color=None):
-    t.text(surface, label, t.Fonts.small, t.GREY, (x, y))
-    t.text(surface, str(value), t.Fonts.med, value_color or t.WHITE, (x + w - 4, y - 2), align="right")
 
 
 def _relative_time(ts):
@@ -12,58 +11,92 @@ def _relative_time(ts):
         return "N/A"
     try:
         dt = datetime.datetime.fromtimestamp(float(ts))
-        seconds = (datetime.datetime.now() - dt).total_seconds()
+        seconds = max(0, (datetime.datetime.now() - dt).total_seconds())
         if seconds < 3600:
-            return f"{max(1, int(seconds // 60))}m ago"
+            return f"{max(1, int(seconds // 60))} MIN AGO"
         if seconds < 172800:
-            return f"{int(seconds // 3600)}h ago"
-        return f"{int(seconds // 86400)}d ago"
-    except Exception:
+            return f"{int(seconds // 3600)} HRS AGO"
+        return f"{int(seconds // 86400)} DAYS AGO"
+    except (ValueError, TypeError, OSError, OverflowError):
         return "N/A"
 
 
-def draw(surface, content_rect, hub_state):
-    x, y, w, h = content_rect
-    summary = hub_state.get("pihole_summary")
-    blocking = hub_state.get("pihole_blocking")
+def _numeric(n):
+    return isinstance(n, (int, float)) and math.isfinite(n)
 
-    status_color = t.STATUS_OK if blocking else (t.STATUS_BAD if blocking is False else t.GREY)
-    status_text = "ENABLED" if blocking else ("DISABLED" if blocking is False else "UNKNOWN")
 
-    t.pill(surface, (x, y, w, 22), status_color)
-    t.text(surface, f"GRAVITY: {status_text}", t.Fonts.med, t.BLACK, (x + 10, y + 2))
+def _count(n):
+    return f"{int(n):,}" if _numeric(n) else "N/A"
 
-    if not summary:
-        t.text(surface, "PI-HOLE UNREACHABLE", t.Fonts.med, t.STATUS_BAD, (x, y + 34))
-        t.text(surface, "check config.py PIHOLE_HOST / PASSWORD", t.Fonts.tiny, t.GREY, (x, y + 54))
+
+def _query_bars(surface, history):
+    # Use every sample. Downsample long histories to 48 half-hour bins.
+    # Averaging per interval keeps unequal bin sizes comparable.
+    if not isinstance(history, (tuple, list)) or not history:
+        t.label(surface, 193, 205, "NO HISTORY DATA", 16, t.LILAC, "center", cache=True)
         return
+    size = len(history)
+    bins = min(48, size)
+    pairs = []
+    for i in range(bins):
+        total = blocked = samples = 0
+        for j in range(i*size//bins, (i+1)*size//bins):
+            row = history[j]
+            if not isinstance(row, dict) or not _numeric(row.get("total")):
+                continue
+            total += max(0, row["total"])
+            if _numeric(row.get("blocked")):
+                blocked += max(0, row["blocked"])
+            samples += 1
+        pairs.append((total / max(1, samples), blocked / max(1, samples)))
+    peak = max(a for a, b in pairs) or 1
+    pygame.draw.rect(surface, t.LEG, (70, 217, 246, 1))
+    for i, (total, blocked) in enumerate(pairs):
+        x = 70 + i*247//bins
+        width = (i+1)*247//bins - i*247//bins - 1
+        if total > 0:
+            n = max(1, round(total / peak * 34))
+            pygame.draw.rect(surface, t.BLUE, (x, 218-n, width, n))
+            if blocked > 0:
+                n = max(1, round(min(total, blocked) / peak * 34))
+                pygame.draw.rect(surface, t.SALMON, (x, 218-n, width, n))
 
-    row_y = y + 28
-    row_h = 18
-    _kv(surface, x, row_y, w, "QUERIES TODAY", summary.get("total", "N/A"))
-    _kv(surface, x, row_y + row_h, w, "BLOCKED TODAY", summary.get("blocked", "N/A"), t.STATUS_WARN)
-    pct = summary.get("percent_blocked")
-    pct_str = f"{pct:.1f}%" if isinstance(pct, (int, float)) else "N/A"
-    _kv(surface, x, row_y + row_h * 2, w, "PERCENT BLOCKED", pct_str, t.STATUS_WARN)
-    _kv(surface, x, row_y + row_h * 3, w, "DOMAINS ON LIST", summary.get("domains_blocked", "N/A"))
-    _kv(surface, x, row_y + row_h * 4, w, "ACTIVE CLIENTS",
-        f"{summary.get('clients_active', 'N/A')}/{summary.get('clients_total', 'N/A')}")
 
-    gravity_ts = hub_state.get("pihole_gravity_last_update")
-    _kv(surface, x, row_y + row_h * 5, w, "GRAVITY UPDATED", _relative_time(gravity_ts), t.GOLD)
-
-    # ---- 24h query volume sparkline ----
-    spark_y = row_y + row_h * 6 + 4
-    t.text(surface, "QUERY VOLUME (24H)", t.Fonts.tiny, t.GREY, (x, spark_y))
-    t.text(surface, "TOTAL", t.Fonts.tiny, t.GOLD, (x + w - 90, spark_y), align="left")
-    t.text(surface, "BLOCKED", t.Fonts.tiny, t.STATUS_BAD, (x + w - 46, spark_y), align="left")
-
-    history = hub_state.get("pihole_history")
-    spark_rect = (x, spark_y + 12, w, max(h - (spark_y + 12 - y), 20))
-    if history:
-        totals = [p["total"] for p in history]
-        blocked = [p["blocked"] for p in history]
-        t.draw_sparkline(surface, spark_rect, totals, t.GOLD,
-                          fill_color=(60, 48, 0), baseline_values=blocked, baseline_color=t.STATUS_BAD)
+def draw(surface, content_rect, hub_state):
+    summary = hub_state.get("pihole_summary") or {}
+    blocking = hub_state.get("pihole_blocking")
+    if blocking is True:
+        word, color = "ENABLED", t.PEACH
+    elif blocking is False:
+        word, color = "DISABLED", t.AMBER
     else:
-        t.draw_sparkline(surface, spark_rect, None, t.GOLD)
+        word, color = "UNKNOWN", t.LILAC
+
+    t.cap(surface, 70, 32, 162, 22, t.PERIWINKLE)
+    t.label(surface, 81, 49, "GRAVITY", 17, t.BLACK, cache=True)
+    pygame.draw.rect(surface, color, (235, 32, 81, 22))
+    t.label(surface, 276, 49, word, 17, t.BLACK, "center", cache=True)
+
+    ratio = summary.get("percent_blocked")
+    active, all_clients = summary.get("clients_active"), summary.get("clients_total")
+    rows = (
+        ("QUERIES TODAY", _count(summary.get("total"))),
+        ("BLOCKED TODAY", _count(summary.get("blocked"))),
+        ("PERCENT BLOCKED", f"{ratio:.1f}%" if _numeric(ratio) else "N/A"),
+        ("DOMAINS ON LIST", _count(summary.get("domains_blocked"))),
+        ("ACTIVE CLIENTS", f"{_count(active)} / {_count(all_clients)}"),
+        ("GRAVITY UPDATED", _relative_time(hub_state.get("pihole_gravity_last_update"))),
+    )
+    for i, (name, value) in enumerate(rows):
+        y = 72 + 17*i
+        accent = i in (1, 2)
+        t.label(surface, 70, y, name, 15, t.SALMON if accent else t.LILAC, cache=True)
+        t.label(surface, 316, y, value, 17, t.SALMON if accent else t.LIGHT,
+                "right", max_w=132)
+
+    pygame.draw.rect(surface, t.LEG, (70, 164, 246, 1))
+    t.label(surface, 70, 179, "QUERY VOLUME  /  24 H", 14, t.PEACH, max_w=129, cache=True)
+    for x, caption, color in [(204, "TOTAL", t.BLUE), (259, "BLOCKED", t.SALMON)]:
+        pygame.draw.rect(surface, color, (x, 171, 9, 7))
+        t.label(surface, x+13, 179, caption, 14, color, max_w=43, cache=True)
+    _query_bars(surface, hub_state.get("pihole_history"))

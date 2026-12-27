@@ -1,33 +1,19 @@
 #!/usr/bin/env python3
-"""
-Argon POD LCARS Display -- main application.
+"""Argon POD LCARS 3.0. Display directly on the RGB565 framebuffer.
 
-Renders straight to the POD's framebuffer (/dev/fb0) with pygame, no X11
-required. Screens can be switched by tapping the LCARS nav pills on the
-resistive touchscreen, by cycling with buttons 1 (left) and 4 (right),
-or automatically via the idle carousel; buttons 2/3 dim/brighten. The
-display blanks during quiet hours. A flashing RED ALERT frame overrides
-everything if Pi-hole blocking is confirmed disabled; a slower YELLOW
-ALERT frame overrides everything if Pi-hole can't be reached at all.
-A SETTINGS button on SHIP'S LOG opens a touch panel for adjusting
-sleep/wake time, default brightness, and carousel interval -- changes
-persist across restarts via settings_store.py.
+The input loop runs at the configured FPS. Only a visible change triggers
+a render. Background data collectors remain active while the panel sleeps.
+Red indicates a Pi-hole timeout. Yellow indicates confirmed disabled blocking.
 """
 import datetime
 import glob
 import os
-import sys
+import tempfile
 import time
 import threading
 import traceback
 from array import array
-from queue import Queue
-
-try:
-    import numpy as np
-    HAVE_NUMPY = True
-except ImportError:
-    HAVE_NUMPY = False
+from queue import Empty, Queue
 
 import config
 import settings_store
@@ -94,6 +80,20 @@ def format_clock(now, twelve_hour):
 
 
 def to_logical_pos(pos):
+    """Invert framebuffer rotation after the physical touch calibration."""
+    angle = config.ROTATE_DEGREES % 360
+    if not angle or config.WINDOWED_DEV_MODE:
+        return pos
+    w, h = config.SCREEN_W, config.SCREEN_H
+    x, y = pos
+    if angle == 180:
+        return (w - 1 - x, h - 1 - y)
+    # The rotated result is scaled to fit the fixed physical framebuffer.
+    u, v = x * h // w, y * w // h
+    if angle == 90:
+        return (w - 1 - v, u)
+    if angle == 270:
+        return (v, h - 1 - u)
     return pos
 
 
@@ -254,318 +254,323 @@ class TouchInputManager:
         try:
             while True:
                 out.append(self.events.get_nowait())
-        except Exception:
+        except Empty:
             pass
         return out
 
 
+class RGB565Encoder:
+    """Reuse one packed surface, with a software fallback for odd strides."""
+
+    MASKS = (0xF800, 0x07E0, 0x001F, 0)
+    FORMAT_ERRORS = (pygame.error, AttributeError, TypeError, ValueError, BufferError,
+                     NotImplementedError)
+
+    def __init__(self, width, height):
+        self.size = width, height
+        self._surface = None
+        self._pixels = None
+        try:
+            surface = pygame.Surface(self.size, 0, 16, self.MASKS)
+            if surface.get_pitch() == width * 2 and surface.get_masks() == self.MASKS:
+                self._surface = surface
+        except self.FORMAT_ERRORS:
+            pass
+
+    def encode(self, source):
+        """Return a byte view. Release it before the next frame is converted."""
+        if source.get_size() != self.size:
+            source = pygame.transform.scale(source, self.size)
+        if self._surface is not None:
+            try:
+                self._surface.blit(source, (0, 0))
+                return memoryview(self._surface.get_buffer()).cast("B")
+            except self.FORMAT_ERRORS:
+                self._surface = None
+
+        if self._pixels is None:
+            self._pixels = array("H", [0]) * (self.size[0] * self.size[1])
+        raw = pygame.image.tostring(source, "RGB")
+        for pixel, offset in enumerate(range(0, len(raw), 3)):
+            self._pixels[pixel] = ((raw[offset] >> 3) << 11
+                                   | (raw[offset+1] >> 2) << 5
+                                   | (raw[offset+2] >> 3))
+        return memoryview(self._pixels).cast("B")
+
+
 class FramebufferWriter:
     def __init__(self, device, width, height):
-        self.width = width
-        self.height = height
+        self.encoder = RGB565Encoder(width, height)
         self._fh = open(device, "r+b", buffering=0)
-        self._pixels = array("H", [0]) * (width * height)
 
     def present(self, surface):
-        if surface.get_size() != (self.width, self.height):
-            surface = pygame.transform.scale(surface, (self.width, self.height))
-
-        raw = pygame.image.tostring(surface, "RGB")
-
-        if HAVE_NUMPY:
-            # Vectorized RGB888 -> RGB565 pack. On a Pi Zero 2W this is
-            # dramatically cheaper than the pure-Python per-pixel loop
-            # below (76,800 iterations/frame) -- same bit-packing math,
-            # just done as array ops instead of a Python-level loop.
-            arr = np.frombuffer(raw, dtype=np.uint8).reshape((self.height, self.width, 3))
-            r = arr[:, :, 0].astype(np.uint16)
-            g = arr[:, :, 1].astype(np.uint16)
-            b = arr[:, :, 2].astype(np.uint16)
-            rgb565 = ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3)
+        with self.encoder.encode(surface) as pixels:
             self._fh.seek(0)
-            self._fh.write(rgb565.astype(np.uint16).tobytes())
-            return
+            offset = 0
+            while offset < len(pixels):
+                sent = self._fh.write(pixels[offset:])
+                if not sent:
+                    raise OSError("Incomplete framebuffer write")
+                offset += sent
 
-        # Fallback if numpy isn't installed -- same output, just slower.
-        pixels = self._pixels
-        j = 0
-        for i in range(self.width * self.height):
-            r = raw[j]
-            g = raw[j + 1]
-            b = raw[j + 2]
-            j += 3
-            pixels[i] = ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3)
-
-        self._fh.seek(0)
-        self._fh.write(pixels.tobytes())
+    def close(self):
+        self._fh.close()
 
 
-def rect_hit(rect, pos, pad=18):
-    if pad <= 0:
-        return rect.collidepoint(pos)
-    return rect.inflate(pad * 2, pad * 2).collidepoint(pos)
+def mark_ready():
+    """Publish only after the first complete frame reaches the device."""
+    if os.geteuid() != 0:
+        return
+    with tempfile.NamedTemporaryFile(mode="w", encoding="ascii", prefix=".argon-lcars-",
+                                     dir="/run", delete=False) as f:
+        f.write(f"{os.getpid()}\n")
+    os.replace(f.name, "/run/argon-lcars-ready")
 
-def main():
-    pygame.init()
-    t.Fonts.init()
 
-    if config.WINDOWED_DEV_MODE:
-        display = pygame.display.set_mode((config.SCREEN_W, config.SCREEN_H))
-        pygame.display.set_caption("Argon POD LCARS")
-        render_surface = display
+def health_alert(state, now, started):
+    """Use a monotonic clock so boot-time NTP corrections cannot cause alerts."""
+    seen = state.get("pihole_last_seen")
+    if now - (seen if seen is not None else started) >= config.NETWORK_TIMEOUT_SEC:
+        return "red"
+    if config.RED_ALERT_ON_BLOCKING_DISABLED and state.get("pihole_blocking") is False:
+        return "yellow"
+    return None
+
+
+# Snapshot members are replaced, never modified in place by the data workers.
+VISIBLE_FIELDS = {
+    "OPS": ("system",),
+    "ENGINEERING": ("pihole_summary", "pihole_blocking", "pihole_gravity_last_update",
+                    "pihole_history"),
+    "TACTICAL": ("pihole_blocking", "pihole_latency_ms", "pihole_upstream_dns",
+                 "pihole_top_blocked", "pihole_top_allowed", "pihole_top_client"),
+    "COMMS": ("pihole_recent_queries",),
+    "ASTROMETRICS": ("weather", "moon", "iss"),
+    "SHIP'S LOG": ("pihole_versions",),
+    "yellow": ("pihole_blocking_timer_sec", "pihole_blocking_timer_polled_ts"),
+}
+
+
+def render_key(view, wall, brightness, state, settings):
+    if view == "quiet":
+        return ("quiet",)
+    if view == "red":
+        return (view, brightness, int(wall * config.RED_ALERT_FLASH_HZ) % 2)
+    if view == "SETTINGS":
+        fields = tuple(settings.items())
     else:
-        # SDL only exists here to keep pygame's event loop alive. The real
-        # visible output is written directly to /dev/fb0.
-        pygame.display.set_mode((1, 1))
-        pygame.display.set_caption("Argon POD LCARS")
-        render_surface = pygame.Surface((config.SCREEN_W, config.SCREEN_H))
+        fields = tuple(state.get(key) for key in VISIBLE_FIELDS[view])
+        if view == "SHIP'S LOG":
+            # The CPU and network counters change frequently, but are hidden here.
+            system = state.get("system") or {}
+            fields += tuple(system.get(k) for k in ("boot_time", "hostname", "pi_model", "uptime"))
+    return (view, brightness, int(wall), settings["time_format_12h"], fields)
 
-    fb = FramebufferWriter(config.FRAMEBUFFER, config.SCREEN_W, config.SCREEN_H)
-    touch = TouchInputManager(config.SCREEN_W, config.SCREEN_H)
 
-    hub = DataHub()
-    hub.start()
+def adjust_setting(settings, row, direction):
+    if row in (0, 1):
+        key = ("quiet_hours_start_min", "quiet_hours_end_min")[row]
+        settings[key] = (settings[key] + direction * CLOCK_STEP_MIN) % 1440
+    elif row == 2:
+        new_value = settings["brightness_default"] + direction * BRIGHTNESS_ADJUST_STEP
+        settings["brightness_default"] = round(max(
+            config.BRIGHTNESS_MIN, min(config.BRIGHTNESS_MAX, new_value)), 2)
+    elif row == 3:
+        settings["carousel_interval_sec"] = max(
+            CYCLE_MIN_SEC, settings["carousel_interval_sec"] + direction * CYCLE_ADJUST_STEP)
+    elif row == 4:
+        settings["time_format_12h"] = not settings["time_format_12h"]
 
-    buttons = ButtonManager()
-    buttons.start()
-    touch.start()
 
-    user_settings = settings_store.load()
+def display_loop(surface, fb, hub, buttons, touch):
+    width, height = surface.get_size()
+    settings = settings_store.load()
+    content = t.content_rect_for(width, height)
+    nav = t.nav_button_rects(width, height)
+    tactical_btn = tactical.action_button_rect(content)
+    log_btn = ships_log.settings_button_rect(content)
 
-    content_rect = t.content_rect_for(config.SCREEN_W, config.SCREEN_H)
-    tactical_btn_rect = tactical.action_button_rect(content_rect)
-    ships_log_btn_rect = ships_log.settings_button_rect(content_rect)
-
+    clock = pygame.time.Clock()
+    started = last_advance = time.monotonic()
     screen_index = 0
     settings_open = False
-    brightness = user_settings["brightness_default"]
-    was_quiet = False
-    quiet_peek_until = 0
-    red_alert_snoozed_until = 0
-    now_ts = time.time()
-    last_interaction_ts = now_ts
-    last_carousel_advance_ts = now_ts
-    clock = pygame.time.Clock()
+    brightness = settings["brightness_default"]
+    overlay = overlay_brightness = None
+    awake_until = 0.0
+    muted_alert = None
+    muted_until = 0.0
+    view = None
+    last_key = None
+    state = {}
+    version = None
+    first_frame = True
 
-    # ---- Render throttling state ----
-    # The event loop runs at FPS (for touch responsiveness), but the
-    # draw+present pipeline only runs when something actually changed.
-    # At 20fps with a seconds-resolution clock, that's ~1 render/sec
-    # instead of 20 -- the other 19 frames were producing a
-    # pixel-identical image and writing it to the framebuffer anyway.
-    last_render_key = None
-    _overlay_cache = {"surface": None, "brightness": None}
+    def handle_touch(pos, now):
+        # Act only on the view that was actually displayed before this tap.
+        nonlocal screen_index, settings_open, brightness, muted_alert, muted_until
+        if view in ("red", "yellow"):
+            if view == "yellow" and yellow_alert.resume_button_rect(width, height).collidepoint(pos):
+                hub.enable_blocking_async()
+            muted_alert, muted_until = view, now + config.RED_ALERT_SNOOZE_SEC
+            return
 
-    def get_overlay(b):
-        """Cached dim overlay -- only reallocated when brightness moves."""
-        if _overlay_cache["brightness"] != b:
-            surf = pygame.Surface((config.SCREEN_W, config.SCREEN_H), pygame.SRCALPHA)
-            surf.fill((0, 0, 0, int((1 - b) * 255)))
-            _overlay_cache["surface"] = surf
-            _overlay_cache["brightness"] = b
-        return _overlay_cache["surface"]
-
-    def handle_touch(touch_pos, currently_blanked, now_ts):
-        nonlocal screen_index, settings_open, brightness, quiet_peek_until, red_alert_snoozed_until
-
-        if currently_blanked:
-            quiet_peek_until = now_ts + config.QUIET_HOURS_WAKE_PEEK_SEC
-            return True
-
-        hit_nav = False
-        touch_pos = to_logical_pos(touch_pos)
-        for name, rect in t.nav_button_rects(config.SCREEN_W, config.SCREEN_H):
-            if rect_hit(rect, touch_pos, pad=2):
+        for name, rect in nav:
+            if rect.collidepoint(pos):
                 screen_index = t.SCREENS.index(name)
                 settings_open = False
-                red_alert_snoozed_until = time.time() + config.RED_ALERT_SNOOZE_SEC
-                hit_nav = True
-                break
+                return
 
-        if not hit_nav:
-            if settings_open:
-                if rect_hit(settings_screen.back_button_rect(content_rect), touch_pos, pad=22):
-                    settings_open = False
-                else:
-                    for i in range(len(settings_screen.ROW_LABELS)):
-                        minus_hit = rect_hit(settings_screen.minus_button_rect(content_rect, i), touch_pos, pad=18)
-                        plus_hit = rect_hit(settings_screen.plus_button_rect(content_rect, i), touch_pos, pad=18)
-                        if not (minus_hit or plus_hit):
-                            continue
-                        d = -1 if minus_hit else 1
-                        if i == 0:
-                            user_settings["quiet_hours_start_min"] = (
-                                user_settings["quiet_hours_start_min"] + d * CLOCK_STEP_MIN
-                            ) % 1440
-                        elif i == 1:
-                            user_settings["quiet_hours_end_min"] = (
-                                user_settings["quiet_hours_end_min"] + d * CLOCK_STEP_MIN
-                            ) % 1440
-                        elif i == 2:
-                            user_settings["brightness_default"] = round(min(
-                                config.BRIGHTNESS_MAX,
-                                max(config.BRIGHTNESS_MIN,
-                                    user_settings["brightness_default"] + d * BRIGHTNESS_ADJUST_STEP),
-                            ), 2)
-                            brightness = user_settings["brightness_default"]
-                        elif i == 3:
-                            user_settings["carousel_interval_sec"] = max(
-                                CYCLE_MIN_SEC,
-                                user_settings["carousel_interval_sec"] + d * CYCLE_ADJUST_STEP,
-                            )
-                        elif i == 4:
-                            user_settings["time_format_12h"] = not user_settings["time_format_12h"]
-                        settings_store.save(user_settings)
-                        break
-            elif t.SCREENS[screen_index] == "TACTICAL":
-                if rect_hit(tactical_btn_rect, touch_pos, pad=28):
-                    hub.disable_blocking_async(config.TACTICAL_DISABLE_SECONDS)
-            elif t.SCREENS[screen_index] == "SHIP'S LOG":
-                if rect_hit(ships_log_btn_rect, touch_pos, pad=24):
-                    settings_open = True
-        return True
+        if view == "SETTINGS":
+            hit = settings_screen.hit_test(content, pos)
+            if hit == "back":
+                settings_open = False
+            elif hit is not None:
+                row, direction = hit
+                new_values = settings.copy()
+                adjust_setting(new_values, row, direction)
+                if settings_store.save(new_values) is not False:
+                    settings.update(new_values)
+                    if row == 2:
+                        brightness = settings["brightness_default"]
+        elif view == "TACTICAL" and tactical_btn.collidepoint(pos):
+            if state.get("pihole_blocking") is True:
+                hub.disable_blocking_async(config.TACTICAL_DISABLE_SECONDS)
+        elif view == "SHIP'S LOG" and log_btn.collidepoint(pos):
+            settings_open = True
 
-    running = True
-    while running:
-        interacted = False
-        now_ts = time.time()
-        now = datetime.datetime.now()
-
-        quiet_raw = config.QUIET_HOURS_ENABLED and is_quiet_hours(
-            now, user_settings["quiet_hours_start_min"], user_settings["quiet_hours_end_min"]
-        )
-        currently_blanked = quiet_raw and now_ts > quiet_peek_until
-
+    while True:
+        now = time.monotonic()
+        wall = time.time()
+        moment = datetime.datetime.fromtimestamp(wall)
+        scheduled = config.QUIET_HOURS_ENABLED and is_quiet_hours(
+            moment, settings["quiet_hours_start_min"], settings["quiet_hours_end_min"])
+        blanked = scheduled and now >= awake_until
+        touch_pos = None
         for event in pygame.event.get():
             if event.type == pygame.QUIT:
-                running = False
-            elif event.type == pygame.KEYDOWN:
+                return
+            if event.type == pygame.KEYDOWN:
                 if event.key == pygame.K_ESCAPE:
-                    running = False
+                    return
                 buttons.feed_key(event.key)
             elif event.type == pygame.MOUSEBUTTONDOWN and config.TOUCH_ENABLED:
-                interacted = handle_touch(event.pos, currently_blanked, now_ts)
-
-        for touch_pos in touch.poll():
-            interacted = handle_touch(touch_pos, currently_blanked, now_ts)
-
-        for evt in buttons.poll():
-            interacted = True
-            if currently_blanked:
-                quiet_peek_until = now_ts + config.QUIET_HOURS_WAKE_PEEK_SEC
-                continue
-            if evt == EVT_ANY:
-                red_alert_snoozed_until = time.time() + config.RED_ALERT_SNOOZE_SEC
-            elif evt == EVT_PREV:
-                screen_index = (screen_index - 1) % len(t.SCREENS)
-                settings_open = False
-            elif evt == EVT_NEXT:
-                screen_index = (screen_index + 1) % len(t.SCREENS)
-                settings_open = False
-            elif evt == EVT_DIM:
-                brightness = max(config.BRIGHTNESS_MIN, brightness - config.BRIGHTNESS_STEP)
-            elif evt == EVT_BRIGHT:
-                brightness = min(config.BRIGHTNESS_MAX, brightness + config.BRIGHTNESS_STEP)
-
-        now_ts = time.time()
-        if interacted:
-            last_interaction_ts = now_ts
-            last_carousel_advance_ts = now_ts
-        elif (
-            config.CAROUSEL_ENABLED
-            and not settings_open
-            and now_ts - last_interaction_ts >= user_settings["carousel_interval_sec"]
-            and now_ts - last_carousel_advance_ts >= user_settings["carousel_interval_sec"]
-        ):
+                if config.WINDOWED_DEV_MODE or not HAVE_EVDEV:
+                    touch_pos = event.pos
+        taps = touch.poll() if config.TOUCH_ENABLED and not config.WINDOWED_DEV_MODE else []
+        if taps:
+            # Coalesce a burst rather than activating a control on the next screen.
+            touch_pos = taps[0]
+        presses = buttons.poll()
+        if touch_pos is not None or presses:
+            last_advance = now
+            if scheduled:
+                awake_until = now + config.QUIET_HOURS_WAKE_PEEK_SEC
+            if not blanked and view != "quiet":
+                if touch_pos is not None:
+                    handle_touch(to_logical_pos(touch_pos), now)
+                for evt in presses:
+                    if evt == EVT_ANY and view in ("red", "yellow"):
+                        muted_alert, muted_until = view, now + config.RED_ALERT_SNOOZE_SEC
+                    elif evt in (EVT_PREV, EVT_NEXT):
+                        delta = 1 if evt == EVT_NEXT else -1
+                        screen_index = (screen_index + delta) % len(t.SCREENS)
+                        settings_open = False
+                    elif evt == EVT_DIM:
+                        brightness = max(config.BRIGHTNESS_MIN, brightness - config.BRIGHTNESS_STEP)
+                    elif evt == EVT_BRIGHT:
+                        brightness = min(config.BRIGHTNESS_MAX, brightness + config.BRIGHTNESS_STEP)
+                if settings_open:
+                    # A sleep time change may place us inside quiet hours immediately.
+                    awake_until = now + config.QUIET_HOURS_WAKE_PEEK_SEC
+        elif (config.CAROUSEL_ENABLED and not settings_open
+              and now - last_advance >= settings["carousel_interval_sec"]):
             screen_index = (screen_index + 1) % len(t.SCREENS)
-            last_carousel_advance_ts = now_ts
+            last_advance = now
 
-        current_screen = t.SCREENS[screen_index]
-        state = hub.get()
-        state["time_format_12h"] = user_settings["time_format_12h"]
-
-        quiet = quiet_raw and now_ts > quiet_peek_until
-        if was_quiet and not quiet:
-            brightness = user_settings["brightness_default"]
-        was_quiet = quiet
-
-        # ---- Determine what would be drawn, before drawing it ----
-        blocking = state.get("pihole_blocking")
-        last_contact = state.get("pihole_last_contact_ts")
-        network_down = last_contact is None or (now_ts - last_contact) > config.NETWORK_TIMEOUT_SEC
-
-        red_alert_active = (not quiet) and network_down and now_ts > red_alert_snoozed_until
-        yellow_alert_active = (
-            (not quiet)
-            and config.RED_ALERT_ON_BLOCKING_DISABLED
-            and blocking is False
-            and not network_down
-            and now_ts > red_alert_snoozed_until
-        )
-
-        now_str = format_clock(now, user_settings["time_format_12h"])
-
-        # Alert screens animate (pulsing border, live countdown), so their
-        # pulse phase and the current second have to be part of the key or
-        # they'd freeze. Everything else is static between data updates.
-        if red_alert_active:
-            anim = (int(now_ts * config.RED_ALERT_FLASH_HZ) % 2, int(now_ts))
-        elif yellow_alert_active:
-            anim = (int(now_ts) % 2, int(now_ts))
+        if scheduled and now >= awake_until:
+            view = "quiet"
         else:
-            anim = None
-
-        render_key = (
-            quiet,
-            current_screen,
-            settings_open,
-            round(brightness, 3),
-            red_alert_active,
-            yellow_alert_active,
-            anim,
-            None if quiet else now_str,
-            hub.version(),
-            tuple(sorted(user_settings.items())),
-        )
-
-        if render_key != last_render_key:
-            last_render_key = render_key
-
-            if quiet:
-                render_surface.fill(t.BLACK)
+            if view == "quiet":
+                brightness = settings["brightness_default"]
+                last_advance = now
+            version, fresh = hub.snapshot_since(version)
+            if fresh is not None:
+                state = fresh
+            alert = health_alert(state, now, started)
+            if alert != muted_alert or now >= muted_until:
+                muted_alert = None
+            if alert and alert != muted_alert:
+                view = alert
             else:
-                if red_alert_active:
-                    red_alert.draw(render_surface, config.SCREEN_W, config.SCREEN_H, state)
-                elif yellow_alert_active:
-                    yellow_alert.draw(render_surface, config.SCREEN_W, config.SCREEN_H, state)
-                elif settings_open:
-                    content_rect, _accent = t.draw_frame(
-                        render_surface, config.SCREEN_W, config.SCREEN_H,
-                        "SETTINGS", now_str, alert=False,
-                    )
-                    settings_screen.draw(render_surface, content_rect, user_settings)
+                view = "SETTINGS" if settings_open else t.SCREENS[screen_index]
+
+        key = render_key(view, wall, brightness, state, settings)
+        if key != last_key:
+            if view == "quiet":
+                surface.fill(t.BLACK)
+            else:
+                state["time_format_12h"] = settings["time_format_12h"]
+                if view == "red":
+                    red_alert.draw(surface, width, height, state)
+                elif view == "yellow":
+                    yellow_alert.draw(surface, width, height, state)
                 else:
-                    content_rect, _accent = t.draw_frame(
-                        render_surface, config.SCREEN_W, config.SCREEN_H,
-                        current_screen, now_str, alert=False,
-                    )
-                    SCREEN_DRAW[current_screen](render_surface, content_rect, state)
-
+                    clock_str = format_clock(moment, settings["time_format_12h"])
+                    area, _ = t.draw_frame(surface, width, height, view, clock_str, alert=False)
+                    if view == "SETTINGS":
+                        settings_screen.draw(surface, area, settings)
+                    else:
+                        SCREEN_DRAW[view](surface, area, state)
                 if brightness < 1.0:
-                    render_surface.blit(get_overlay(brightness), (0, 0))
-
-            if config.ROTATE_DEGREES:
-                fb.present(pygame.transform.rotate(render_surface, config.ROTATE_DEGREES))
+                    if overlay is None:
+                        overlay = pygame.Surface((width, height), pygame.SRCALPHA)
+                    if brightness != overlay_brightness:
+                        overlay.fill((0, 0, 0, int((1 - brightness) * 255)))
+                        overlay_brightness = brightness
+                    surface.blit(overlay, (0, 0))
+            if fb is None:
+                pygame.display.flip()
             else:
-                fb.present(render_surface)
-
+                output = surface
+                if config.ROTATE_DEGREES:
+                    output = pygame.transform.rotate(surface, config.ROTATE_DEGREES)
+                fb.present(output)
+                if first_frame:
+                    mark_ready()
+                    first_frame = False
+            last_key = key
         clock.tick(config.FPS)
 
-    hub.stop()
-    buttons.stop()
-    touch.stop()
-    pygame.quit()
-    sys.exit(0)
+
+def main():
+    if (config.SCREEN_W, config.SCREEN_H) != (320, 240):
+        raise ValueError("NCC-1018 requires the 320 x 240 Argon POD display")
+    pygame.init()
+    t.Fonts.init()
+    fb = None
+    touch = TouchInputManager(config.SCREEN_W, config.SCREEN_H)
+    hub = DataHub()
+    buttons = ButtonManager()
+    try:
+        if config.WINDOWED_DEV_MODE:
+            surface = pygame.display.set_mode((config.SCREEN_W, config.SCREEN_H))
+            pygame.display.set_caption("Argon POD LCARS / NCC-1018")
+        else:
+            pygame.display.set_mode((1, 1))
+            surface = pygame.Surface((config.SCREEN_W, config.SCREEN_H))
+            fb = FramebufferWriter(config.FRAMEBUFFER, config.SCREEN_W, config.SCREEN_H)
+            if config.TOUCH_ENABLED:
+                touch.start()
+        hub.start()
+        buttons.start()
+        display_loop(surface, fb, hub, buttons, touch)
+    finally:
+        hub.stop()
+        buttons.stop()
+        touch.stop()
+        if fb is not None:
+            fb.close()
+        pygame.quit()
 
 
 if __name__ == "__main__":

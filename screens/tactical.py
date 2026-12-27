@@ -1,8 +1,10 @@
-import pygame
-import lcars_theme as t
-import config
+"""Tactical. Only confirmed active blocking exposes the timed pause control."""
+import math
 
-ACTION_COL_W = 64  # narrower than before, leaves more room for domain text
+import pygame
+import config
+import lcars_theme as t
+
 
 # Common public DNS resolvers, so "1.1.1.1" reads as "Cloudflare (1.1.1.1)"
 # instead of a bare IP. Not exhaustive -- unrecognized IPs just show as-is.
@@ -23,72 +25,75 @@ DNS_PROVIDERS = {
 def _friendly_dns(value):
     if not value:
         return None
-    ip = value.split("#")[0].strip()
-    name = DNS_PROVIDERS.get(ip)
-    return f"{name} ({ip})" if name else ip
+    ip = str(value).split("#", 1)[0].strip()
+    provider = DNS_PROVIDERS.get(ip)
+    return f"{provider} ({ip})" if provider else ip
 
 
 def action_button_rect(content_rect):
-    """Geometry for the 'disable blocking' button -- shared between
-    drawing and main.py's touch hit-testing, same pattern as the sidebar
-    nav buttons."""
-    x, y, w, h = content_rect
-    return pygame.Rect(x + w - ACTION_COL_W, y, ACTION_COL_W, h)
+    """Main uses this same footprint to limit the area that can disable filtering."""
+    return pygame.Rect(245, 32, 71, 186)
 
 
-def _entry(surface, x, y, w, label, value, color):
-    t.pill(surface, (x, y, 10, 14), color)
-    t.text(surface, label, t.Fonts.tiny, t.GREY, (x + 14, y))
-    val = str(value) if value else "N/A"
-    # Measured against the actual available width (not a fixed char
-    # count), so long domain names truncate safely and can never run
-    # into the action button regardless of column width.
-    val = t.fit_text(t.Fonts.small, val, w - 14)
-    t.text(surface, val, t.Fonts.small, t.WHITE, (x + 14, y + 11))
+def _action(surface, content_rect, blocking):
+    rect = action_button_rect(content_rect)
+    x, cx, w = rect.x, rect.centerx, rect.w
+    known = blocking is True or blocking is False
+    end_color = t.GOLD if blocking is True else t.AMBER if known else t.PERIWINKLE
+    body_color = t.AMBER if known else t.PERIWINKLE
+    # The rounded edges face outward at the top and bottom of the control.
+    pygame.draw.rect(surface, end_color, (x, rect.top, w, 28), border_top_right_radius=19)
+    t.label(surface, cx, 52, "PI-HOLE", 17, t.BLACK, "center", cache=True)
+    pygame.draw.rect(surface, body_color, (x, 63, w, 126))
+    pygame.draw.rect(surface, end_color, (x, rect.bottom-26, w, 26), border_bottom_right_radius=18)
+
+    if blocking is True:
+        seconds = int(config.TACTICAL_DISABLE_SECONDS)
+        # A nonstandard interval such as 90s must not read as a single minute.
+        count, unit = (seconds, "SECOND") if seconds % 60 else (seconds//60, "MINUTE")
+        t.label(surface, cx, 89, "DISABLE", 19, t.BLACK, "center", max_w=65, cache=True)
+        t.label(surface, cx, 107, "BLOCKING", 18, t.BLACK, "center", max_w=65, cache=True)
+        t.label(surface, cx, 153, f"{count:02d}", 54, t.BLACK, "center", max_w=65, cache=True)
+        t.label(surface, cx, 176, unit if count == 1 else unit + "S",
+                17, t.BLACK, "center", max_w=65, cache=True)
+        for a in (cx-15, cx-4, cx+7):
+            pygame.draw.polygon(surface, t.BLACK, [
+                (a, 200), (a+5, 205), (a, 210), (a+4, 210), (a+9, 205), (a+4, 200)])
+    else:
+        pygame.draw.rect(surface, t.BLACK, (x+2, 65, w-4, 122))
+        if blocking is False:
+            for a in (cx-9, cx+3):
+                pygame.draw.rect(surface, body_color, (a, 89, 6, 23))
+            message = "PAUSED"
+        else:
+            t.label(surface, cx, 114, "?", 36, body_color, "center", cache=True)
+            message = "UNKNOWN"
+        t.label(surface, cx, 140, "BLOCKING", 17, body_color, "center", max_w=61, cache=True)
+        t.label(surface, cx, 161, message, 20, body_color, "center", max_w=61, cache=True)
+        pygame.draw.rect(surface, t.BLACK, (cx-13, 204, 26, 3))
 
 
 def draw(surface, content_rect, hub_state):
-    x, y, w, h = content_rect
+    ms = hub_state.get("pihole_latency_ms")
+    latency, color = "N/A", t.LILAC
+    if isinstance(ms, (int, float)) and math.isfinite(ms):
+        latency = f"{ms:.0f} ms"
+        color = t.PEACH if ms < 150 else t.AMBER if ms < 400 else t.SCARLET
+    rows = (
+        ("PI-HOLE HOST", config.PIHOLE_HOST, t.BLUE),
+        ("RESPONSE TIME", latency, color),
+        ("UPSTREAM DNS", _friendly_dns(hub_state.get("pihole_upstream_dns")), t.PERIWINKLE),
+        ("TOP BLOCKED DOMAIN", hub_state.get("pihole_top_blocked"), t.SALMON),
+        ("TOP ALLOWED DOMAIN", hub_state.get("pihole_top_allowed"), t.BLUE),
+        ("TOP CLIENT", hub_state.get("pihole_top_client"), t.LAVENDER),
+    )
+    for i, (title, value, color) in enumerate(rows):
+        y = 31 + i*32
+        pygame.draw.rect(surface, color, (70, y+1, 6, 25))
+        t.label(surface, 82, y+10, title, 13, color, max_w=157, cache=True)
+        text = str(value or "N/A")
+        if len(text) > 27:
+            text = text[:12] + "…" + text[-14:]
+        t.label(surface, 82, y+26, text, 16, t.BRIGHT, max_w=157, mixed=True)
 
-    data_w = w - ACTION_COL_W - 10
-
-    row_h = 32
-    _entry(surface, x, y, data_w, "PI-HOLE HOST", config.PIHOLE_HOST, t.PALE_BLUE)
-
-    latency = hub_state.get("pihole_latency_ms")
-    if latency is not None:
-        latency_color = t.STATUS_OK if latency < 150 else (t.STATUS_WARN if latency < 400 else t.STATUS_BAD)
-        _entry(surface, x, y + row_h, data_w, "RESPONSE TIME", f"{latency:.0f}ms", latency_color)
-    else:
-        _entry(surface, x, y + row_h, data_w, "RESPONSE TIME", None, t.GREY)
-
-    _entry(surface, x, y + row_h * 2, data_w, "UPSTREAM DNS",
-           _friendly_dns(hub_state.get("pihole_upstream_dns")), t.BLUE)
-    _entry(surface, x, y + row_h * 3, data_w, "TOP BLOCKED DOMAIN",
-           hub_state.get("pihole_top_blocked"), t.STATUS_BAD)
-    _entry(surface, x, y + row_h * 4, data_w, "TOP ALLOWED DOMAIN",
-           hub_state.get("pihole_top_allowed"), t.STATUS_OK)
-    _entry(surface, x, y + row_h * 5, data_w, "TOP CLIENT",
-           hub_state.get("pihole_top_client"), t.GOLD)
-
-    # ---- Action button: disable blocking for N minutes ----
-    # Colored to match Yellow Alert now, since pressing this legitimately
-    # triggers that alert (confirmed blocking-off), not Red.
-    btn_rect = action_button_rect(content_rect)
-    blocking = hub_state.get("pihole_blocking")
-    if blocking is False:
-        pygame.draw.rect(surface, t.DARK_GREY, btn_rect, border_radius=12)
-        pygame.draw.rect(surface, t.GOLD, btn_rect, width=2, border_radius=12)
-        t.text(surface, "BLOCK", t.Fonts.tiny, t.GOLD,
-               (btn_rect.centerx, btn_rect.centery - 18), align="center")
-        t.text(surface, "PAUSED", t.Fonts.tiny, t.GOLD,
-               (btn_rect.centerx, btn_rect.centery - 4), align="center")
-    else:
-        pygame.draw.rect(surface, t.GOLD, btn_rect, border_radius=12)
-        mins = config.TACTICAL_DISABLE_SECONDS // 60
-        t.text(surface, "DISABLE", t.Fonts.tiny, t.BLACK,
-               (btn_rect.centerx, btn_rect.centery - 24), align="center")
-        t.text(surface, "BLOCKING", t.Fonts.tiny, t.BLACK,
-               (btn_rect.centerx, btn_rect.centery - 10), align="center")
-        t.text(surface, f"{mins} MIN", t.Fonts.tiny, t.BLACK,
-               (btn_rect.centerx, btn_rect.centery + 6), align="center")
+    _action(surface, content_rect, hub_state.get("pihole_blocking"))

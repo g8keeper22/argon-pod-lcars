@@ -15,6 +15,8 @@ class DataHub:
     def __init__(self):
         self._lock = threading.Lock()
         self.pihole_client = PiHoleClient()
+        self._command_lock = threading.Lock()
+        self._refresh_blocking = threading.Event()
         self._state = {
             "system": None,
             "pihole_summary": None,
@@ -27,6 +29,7 @@ class DataHub:
             "pihole_versions": None,
             "pihole_history": None,
             "pihole_last_contact_ts": None,  # last time Pi-hole answered at all
+            "pihole_last_seen": None,  # monotonic, unaffected by clock sync
             "pihole_upstream_dns": None,
             "pihole_latency_ms": None,
             "pihole_gravity_last_update": None,
@@ -42,18 +45,21 @@ class DataHub:
         with self._lock:
             return dict(self._state)
 
-    def version(self):
-        """Monotonic counter bumped on every data write. Lets the render
-        loop detect 'did any data change since last frame?' without
-        deep-comparing the whole state dict."""
+    def snapshot_since(self, version):
+        """Return an atomic snapshot only if something has changed."""
         with self._lock:
-            return self._version
+            if version == self._version:
+                return version, None
+            return self._version, self._state.copy()
+
+    def _update(self, values):
+        with self._lock:
+            if any(self._state.get(k) != v for k, v in values.items()):
+                self._state.update(values)
+                self._version += 1
 
     def _set(self, key, value):
-        with self._lock:
-            if self._state.get(key) != value:
-                self._state[key] = value
-                self._version += 1
+        self._update({key: value})
 
     def start(self):
         threading.Thread(target=self._loop_system, daemon=True).start()
@@ -68,14 +74,31 @@ class DataHub:
 
     def stop(self):
         self._stop = True
+        self._refresh_blocking.set()
+
+    def _command(self, enabled, timer=None):
+        # Repeated taps must never create overlapping blocking requests.
+        if not self._command_lock.acquire(blocking=False):
+            return
+
+        def run():
+            try:
+                if self.pihole_client.set_blocking(enabled, timer=timer):
+                    self._refresh_blocking.set()
+            finally:
+                self._command_lock.release()
+
+        try:
+            threading.Thread(target=run, daemon=True).start()
+        except RuntimeError:
+            self._command_lock.release()
 
     def disable_blocking_async(self, seconds):
-        """Fire-and-forget: disable Pi-hole blocking for `seconds`,
-        called from the Tactical screen's touch button. Runs in its own
-        thread so a slow network call never stalls the render loop."""
-        def _do():
-            self.pihole_client.set_blocking(False, timer=seconds)
-        threading.Thread(target=_do, daemon=True).start()
+        if seconds > 0 and self.get()["pihole_blocking"] is True:
+            self._command(False, seconds)
+
+    def enable_blocking_async(self):
+        self._command(True)
 
     def _loop_system(self):
         while not self._stop:
@@ -95,19 +118,22 @@ class DataHub:
             try:
                 summary = self.pihole_client.summary()
                 blocking, timer_sec = self.pihole_client.blocking_status()
-                self._set("pihole_summary", summary)
-                self._set("pihole_blocking", blocking)
-                self._set("pihole_blocking_timer_sec", timer_sec)
-                self._set("pihole_blocking_timer_polled_ts", time.time() if timer_sec is not None else None)
-                # Any of these succeeding means we were actually able to
-                # talk to Pi-hole -- that's what "network is fine" means
-                # here, distinct from "blocking happens to be off".
+                # Publish the timer, state and health timestamp together.
+                update = {
+                    "pihole_summary": summary,
+                    "pihole_blocking": blocking,
+                    "pihole_blocking_timer_sec": timer_sec,
+                    "pihole_blocking_timer_polled_ts": time.time() if timer_sec is not None else None,
+                }
                 if summary is not None or blocking is not None:
-                    self._set("pihole_last_contact_ts", time.time())
-                    self._set("pihole_latency_ms", self.pihole_client.last_latency_ms)
+                    update["pihole_last_contact_ts"] = time.time()
+                    update["pihole_last_seen"] = time.monotonic()
+                    update["pihole_latency_ms"] = self.pihole_client.last_latency_ms
+                self._update(update)
             except Exception:
                 pass
-            time.sleep(config.REFRESH_PIHOLE)
+            self._refresh_blocking.wait(config.REFRESH_PIHOLE)
+            self._refresh_blocking.clear()
 
     def _loop_pihole_tops(self):
         """Top blocked/allowed domain and top client -- daily aggregates

@@ -1,0 +1,14 @@
+--- LCARS TOUCH SIGNAL 1.0 / NCC-1018 ---
+Kernel 6.18.65+rpt-rpi-v8 | event3 | spi0.1 | pressure 0/1500
+Pen GPIO17 active-low (flags 1) | IRQ spec 17 falling
+DT pressure-max=1500 x-plate-ohms=60 debounce-max=- debounce-tol=- debounce-rep=-
+Phase   sec  Pin   IRQ    SPI  last1s   D/U  axes  peak
+Rest     2   HH     0      0       0   0/0     0     -
+OPS      4   LL   351     88      78   1/0   168  1438
+Lift1    3   HH   180     45       0   0/1    77  1432
+CPU      4   LL   844    169      80   1/0   219  1463
+Lift2    2   HH   222     44       0   0/1    61  1461
+Linux contact ms = 1692, 2676
+Pin = two H/L snapshots. IRQ = interrupts. SPI = touch messages.
+last1s = SPI in final second. D/U = presses/releases. - = unavailable.
+--- END TOUCH SIGNAL ---

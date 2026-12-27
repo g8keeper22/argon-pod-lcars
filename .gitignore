@@ -1,0 +1,29 @@
+# Configuration and user data live on the Pi
+config.py
+config.py.*
+user_settings.json
+.env
+.env.*
+*.log
+LCARS-*.txt
+LCARS-*.csv
+LCARS-*.json
+*.bak
+*.backup
+*.orig
+*.img
+*.img.gz
+*.dtbo
+!overlay/NCC-1018.dtbo
+
+# Local files
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+.pytest_cache/
+.vscode/
+.idea/
+*.swp
+.DS_Store

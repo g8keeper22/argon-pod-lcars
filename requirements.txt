@@ -1,6 +1,9 @@
+# Reference for Raspberry Pi OS Trixie. The installer uses the APT packages
+# python3-pygame, python3-psutil, python3-requests, python3-rpi.gpio and
+# python3-evdev. No global pip installation is needed.
 pygame
 psutil
 requests
 RPi.GPIO
 evdev
-numpy
+# NumPy is optional for comparative graphics diagnostics.

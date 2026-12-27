@@ -1,15 +1,20 @@
 [Unit]
-Description=Argon POD LCARS Display
-After=network-online.target argonpodd.service pihole-FTL.service
+Description=Argon POD LCARS 3.0 / NCC-1018
+After=network-online.target pihole-FTL.service
 Wants=network-online.target
+StartLimitIntervalSec=180
+StartLimitBurst=4
 
 [Service]
 Type=simple
 User=root
 WorkingDirectory=/opt/argon-lcars
-ExecStart=/usr/bin/python3 /opt/argon-lcars/main.py
+ExecStartPre=/usr/bin/python3 -I -B /opt/argon-lcars/hardware.py --wait 25
+ExecStart=/usr/bin/python3 -I -B /opt/argon-lcars/launch.py
 Restart=on-failure
-RestartSec=3
+RestartSec=5
+TimeoutStartSec=45
+Environment=PYGAME_HIDE_SUPPORT_PROMPT=1
 
 [Install]
 WantedBy=multi-user.target

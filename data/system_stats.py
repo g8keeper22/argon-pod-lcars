@@ -19,8 +19,8 @@ def get_cpu_percent():
 def get_ram():
     if psutil:
         vm = psutil.virtual_memory()
-        return vm.percent, vm.used, vm.total
-    return 0.0, 0, 0
+        return vm.percent, vm.used, vm.total, vm.available
+    return 0.0, 0, 0, None
 
 
 def get_disk():
@@ -177,7 +177,7 @@ def _static():
 
 def snapshot():
     cpu = get_cpu_percent()
-    ram_pct, ram_used, ram_total = get_ram()
+    ram_pct, ram_used, ram_total, ram_available = get_ram()
     disk_pct, disk_used, disk_total = get_disk()
     temp_c, temp_f = get_cpu_temp_f()
     static = _static()
@@ -186,6 +186,7 @@ def snapshot():
         "ram_pct": ram_pct,
         "ram_used": ram_used,
         "ram_total": ram_total,
+        "ram_available": ram_available,
         "disk_pct": disk_pct,
         "disk_used": disk_used,
         "disk_total": disk_total,

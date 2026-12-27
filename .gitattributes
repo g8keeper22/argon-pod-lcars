@@ -1,0 +1,5 @@
+# Checkout bytes must agree with the installer manifest.
+* text=auto eol=lf
+*.png binary
+*.ttf binary
+*.dtbo binary

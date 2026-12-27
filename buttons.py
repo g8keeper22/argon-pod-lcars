@@ -10,8 +10,7 @@ Layout:
   Button 4 (GPIO26) -> next screen (cycle right)
 
 NOTE: this bypasses Argon's own argonpodd.service, which normally owns
-these same GPIO lines to drive its config menu. The install script stops
-and disables that service so there's no conflict -- see install.sh.
+these same GPIO lines to drive its config menu. Keep the original 2.9 service setup so there is no pin conflict.
 """
 import queue
 import threading
