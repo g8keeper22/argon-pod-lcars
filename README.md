@@ -1,526 +1,203 @@
-# Argon POD LCARS Display
+# Argon POD LCARS 3.0 · NCC-1018
 
-A Star Trek: TNG LCARS-styled Pi-hole and system dashboard for the Argon
-POD case's 2.8" display, running on a Raspberry Pi Zero 2 W. Six screens
-of live telemetry — network stats, system health, a real-time DNS query
-feed, weather and ISS passes — rendered straight to the framebuffer with
-pygame. No X11, no desktop, starts on boot as a systemd service.
+A TNG-inspired touchscreen for a Raspberry Pi Zero 2 W running Pi-hole. Watch DNS traffic, pause blocking for five minutes or see when the International Space Station will pass overhead. The dashboard starts at boot and writes directly to the 320 × 240 SPI framebuffer.
 
-**v2.6 — built for Raspberry Pi OS Trixie and Pi-hole v6.**
+**Hardware** — Raspberry Pi Zero 2 W and the 2.8-inch Argon POD display with ADS7846 resistive touch.
 
-## Why this exists
+**Software** — Raspberry Pi OS Trixie and a Pi-hole v6 instance on this Pi or another machine.
 
+[Install or upgrade](#install-or-upgrade) · [What changed in 3.0](RELEASE.md) · [Compare 2.9 and 3.0](docs/operations.png) · [Touchscreen fix](#touchscreen-fix) · [Recovery](#recovery)
 
-Most small-SPI-display guides assume Raspberry Pi OS Bookworm, and on
-Trixie a lot of that toolchain quietly stops working:
+![Operations, Astrometrics, Engineering, Tactical, Comms, Ship’s Log, Settings and both alerts](docs/screens.png)
 
-- **SDL's `fbcon` driver** no longer reliably grabs the framebuffer.
-- **`tslib` / `ts_calibrate`** behave erratically.
-- **FBCP won't build at all** — it depends on the DispmanX API that
-  Trixie's DRM/KMS-only graphics stack removed.
+*Offline renders with sample data. The replicator's request for Earl Grey is fictional.*
 
-This project sidesteps all three by going lower-level: it writes RGB565
-bytes directly to `/dev/fb0` and reads touch input straight from `evdev`.
-The Trixie-specific gotchas found along the way are documented throughout
-this README — the `config.txt` truncation bug in the vendor installer and
-the ADS7846 pressure-ceiling issue in particular cost real debugging time
-and aren't written down anywhere else I could find.
+## Using the display
 
-## Hardware
+| Tab | What you can do |
+| --- | --- |
+| **01 OPS** | Check CPU load, memory, storage, temperature, process count and network throughput. |
+| **02 ENG** | See Pi-hole totals, blocked queries, clients and a 24-hour traffic graph. |
+| **03 TAC** | Inspect upstream DNS and top domains. Tap the yellow control to pause blocking for five minutes. |
+| **04 COM** | Watch recent queries and their clients, color-coded by outcome. |
+| **05 AST** | Check weather, sunrise and sunset, the moon phase and the next ISS pass. |
+| **06 LOG** | See uptime, stardate and Pi-hole versions. Open Settings to adjust sleep, wake, brightness, cycle time and clock format. |
 
+Tap a tab to switch pages. The four buttons go back, dim, brighten and go forward, in that order. Settings save immediately. During quiet hours, a tap wakes the display briefly. Dimming and blanking are done in software.
 
-- Raspberry Pi Zero 2 W
-- Argon POD case + POD Display Module (2.8", 320×240, **resistive** touch
-  via ADS7846 on SPI)
-- A Pi-hole v6 instance, either on this same Pi or elsewhere on the network
+**Yellow Alert** means Pi-hole reports that blocking is off. Tap **Resume Blocking** to turn it back on. **Red Alert** means the configured Pi-hole has stopped responding. Tap to silence an alert for 30 seconds.
 
-**The touch panel is resistive — use a stylus.** See the touchscreen
-section below; this is the single most common source of confusion with
-this hardware.
+## Install or upgrade
 
-## Screens
+**If 3.0 already works, no reinstall is needed.** The complete installer includes the POD display configuration. Back up your card and any custom code first. Additional changes to the app will stay in the backup and must be reapplied manually.
 
+| What is on the Zero now? | Use this mode |
+|---|---|
+| Raspberry Pi OS Trixie, no LCARS | `fresh` |
+| Working LCARS 2.9 | `upgrade` |
+| Existing LCARS 3.0 that needs repair | `repair` |
+| You just want a health check | `verify` |
+| You need to reverse the last installation made by this package | `undo` |
 
-**OPS** (CPU/RAM/disk/temp/system load bars with an overall status
-summary, network up/down throughput, process count) · **ENGINEERING**
-(full Pi-hole stats, gravity/blocklist last-updated time, 24h
-query-volume sparkline) · **TACTICAL** (Pi-hole host, API response
-time, upstream DNS with provider name lookup, top blocked/allowed, top
-client, plus a touch button to pause blocking for 5 minutes) ·
-**COMMS** (live-scrolling feed of the most recent DNS queries, color-
-coded allowed/blocked) · **ASTROMETRICS** (weather with icon and day
-length, sunrise/sunset, moon phase with next full/new moon countdown,
-next ISS pass) · **SHIP'S LOG** (Pi-hole versions, hostname, uptime,
-stardate + Earth date).
+### 1. Prepare the Zero
 
-## Alerts
+For a new card, install Raspberry Pi OS Trixie, preferably the 64-bit edition. Enable SSH, create your user and configure networking and the time zone. Boot the Zero with the POD attached. A blank POD at this stage is expected. Make sure SSH works before changing display settings. Use a separate card to keep the working one intact.
 
+The installer needs the operating system, systemd, Python 3, a mounted boot firmware partition and the kernel modules for the display and touch controller. It uses APT for missing Python packages, so allow internet access on first installation. The display overlay is bundled and needs no download. Leave the Argon setup script out of this procedure.
 
-- **RED ALERT** -- Pi-hole hasn't answered *at all* in
-  `NETWORK_TIMEOUT_SEC` (config.py, default 30s). This is the more
-  severe case: we can't even confirm the blocking state. Since Pi-hole
-  runs locally on this same Pi (127.0.0.1), this specifically means
-  Pi-hole's own service (FTL/web) has stopped responding -- not a
-  general network/internet outage the way it would if the app were
-  talking to a remote Pi-hole instead.
-- **YELLOW ALERT** -- Pi-hole answered and *confirmed* blocking is off.
-  Less severe than Red, since it's a known, specific state rather than
-  "no idea what's going on." Shows a live countdown to when blocking
-  auto-resumes if a timer is running (e.g. from Tactical's 5-minute
-  button), or "disabled indefinitely" if blocking was turned off with no
-  timer (such as from Pi-hole's own admin UI).
+For the DNS displays, use an existing Pi-hole v6 on this Pi or elsewhere on your network. Have its address and password ready. Pi-hole installation, DNS configuration, its database and network credentials are separate. This installer never installs, replaces or reconfigures Pi-hole. If Pi-hole runs on this Zero, arrange any reboot for a time when a brief DNS interruption is acceptable.
 
-Either alert can be silenced for 30s by any button press or touch.
+### 2. Get a clean copy
 
-## Idle Carousel
-
-
-If nothing's touched the panel for the configured cycle time (default
-30s), it auto-advances through the screens on that same interval --
-like a real bridge display cycling status boards. Any button press or
-touch resets the idle timer and pauses the carousel for a fresh
-interval. Adjustable from the Settings panel (see below), or set
-`CAROUSEL_ENABLED = False` in config.py to turn it off entirely.
-
-## Settings Panel
-
-
-Tap the **SETTINGS** button in the bottom-right corner of SHIP'S LOG to
-open a touch panel with four adjustable values, each with **-** / **+**
-buttons:
-
-- **Sleep time** and **Wake time** -- the quiet-hours window, in
-  15-minute steps
-- **Brightness** -- the default the display resets to whenever it wakes
-  from quiet hours (adjusting it here also live-previews the change
-  immediately)
-- **Cycle time** -- the idle carousel interval, in 5-second steps
-- **Time format** -- 12-hour (default) or 24-hour, affecting the header
-  clock and the Sleep/Wake time displays; either **-** or **+** just
-  flips it, since it's a two-state toggle rather than a range
-
-Tap **BACK** to return to Ship's Log, or tap any sidebar nav pill to
-jump straight to a screen (also exits Settings). Changes save
-immediately to `user_settings.json` (next to the app) and persist
-across restarts -- config.py's values are only the first-run defaults.
-
-## Controls
-
-
-**Touch** (the POD display is RESISTIVE touch, ADS7846 controller --
-not capacitive, but tapping still works fine, and needs no manual
-calibration in 2.0 -- see "What changed in 2.0" above): tap any of the
-6 colored LCARS pills on the left sidebar to jump straight to that
-screen. On Tactical, tap the yellow button on the right to pause
-Pi-hole blocking for 5 minutes (colored to match Yellow Alert, since
-that's exactly what pressing it will trigger -- expected, not a bug).
-On Ship's Log, tap SETTINGS in the bottom-right to adjust sleep/wake
-time, brightness, and carousel interval (see Settings Panel above).
-
-**Buttons:**
-
-| Button | GPIO | Action |
-|---|---|---|
-| 1 | 16 | Previous screen (cycle left) |
-| 2 | 20 | Dim |
-| 3 | 21 | Brighten |
-| 4 | 26 | Next screen (cycle right) |
-
-Any button or touch also acknowledges/silences an active alert for 30
-seconds.
-
-Brightness is software-simulated (a variable black overlay) since the
-POD display module doesn't expose a documented backlight PWM pin. If you
-later find yours does have one, `main.py`'s brightness block is the spot
-to swap in real PWM control.
-
-## Quiet Hours
-
-
-The screen blanks to black from 11pm-6am (`QUIET_HOURS_START` /
-`QUIET_HOURS_END` in config.py). Background data polling keeps running
-so everything's current the instant it wakes back up. This is a
-software blank, not a true backlight power-off -- same caveat as
-brightness above.
-
-## Prerequisites
-
-
-1. Assemble the POD Case + Display Module per the Argon manual, with a
-   Pi Zero 2 W and full Raspberry Pi OS (Trixie) installed.
-2. Install Argon's own display driver:
-   ```
-   curl https://download.argon40.com/podsystem.sh | bash
-   ```
-   **Before you reboot, check `/boot/firmware/config.txt`.** This
-   script has a real bug on Trixie: one of its `grep` cleanup steps
-   reads and writes the same temp file in the same command, which
-   truncates it before `grep` can read it -- the practical effect is
-   your `config.txt` can end up containing *only* the newly-added Argon
-   lines, with everything else (including `dtoverlay=vc4-kms-v3d`,
-   which Trixie's DRM/KMS stack needs) silently dropped. Confirmed
-   working `config.txt` contents on Trixie:
-   ```
-   dtoverlay=vc4-kms-v3d
-   hdmi_force_hotplug=1
-   dtparam=i2c_arm=on
-   dtparam=spi=on
-   enable_uart=1
-   dtoverlay=tft9341:rotate=270,swapxy=1
-   hdmi_group=2
-   hdmi_mode=1
-   hdmi_mode=87
-   hdmi_cvt 320 240 60 6 0 0 0
-   hdmi_drive=2
-   dtoverlay=gpio-ir,gpio_pin=23
-   ```
-   The `swapxy=1` on the tft9341 overlay line matters -- it's part of
-   what makes the display orientation correct on this panel. Compare
-   your file against this and fix it manually if anything's missing,
-   *then* reboot.
-3. A working Pi-hole v6 instance the app can reach. It can run on this
-   same Pi (the default, `PIHOLE_HOST = "127.0.0.1"`) or on another box
-   on your network -- set `PIHOLE_HOST` accordingly in `config.py`.
-
-## Install
-
+On the Zero, open a terminal or an SSH session. Clone into a new directory outside `/opt/argon-lcars`. Install Git first if your OS image does not include it.
 
 ```bash
-sudo ./install.sh
+cd ~
+git clone https://github.com/g8keeper22/argon-pod-lcars.git argon-pod-lcars-3.0
+cd ~/argon-pod-lcars-3.0
+sha256sum --check --quiet MANIFEST.sha256
 ```
 
-This copies the app to `/opt/argon-lcars`, installs pygame/psutil/
-requests/RPi.GPIO/evdev/numpy, stops Argon's own `argonpodd` button daemon (it
-would otherwise fight this app for the same GPIO lines), and installs/
-starts `argon-lcars.service` so it runs on every boot.
+You can also extract the [release ZIP](https://github.com/g8keeper22/argon-pod-lcars/releases) to a new directory and open the folder containing `install.sh`. Use that folder in place of `~/argon-pod-lcars-3.0` throughout. If a checksum fails, stop and start from an unmodified copy.
 
-Then edit the config and restart:
+### 3. Choose one route
+
+**Fresh card.** Check compatibility first. The preview reports any missing dependencies. It skips the offscreen rendering test until dependencies are available.
 
 ```bash
-sudo nano /opt/argon-lcars/config.py
-sudo systemctl restart argon-lcars
+sudo bash install.sh fresh --check
 ```
 
-At minimum set `PIHOLE_PASSWORD`, and `LATITUDE`/`LONGITUDE` to your own
-location (the defaults are New York City). `PIHOLE_HOST` defaults to
-`127.0.0.1` for a Pi-hole running on this same Pi -- change it to the
-IP or hostname of your Pi-hole box if it lives elsewhere on the network.
-
-### Touchscreen: use a stylus
-
-**The POD panel is RESISTIVE, not capacitive** -- despite what some
-product listings say. Verified on-device: it enumerates as `ti,ads7846`
-(a resistive ADC) on SPI, the overlay carries `ti,x-plate-ohms`, and
-`i2cdetect` finds no touch controller on any I2C bus. A plastic pen cap
-registers touches, which is only possible on a resistive panel.
-
-Practical consequence: it responds to **concentrated pressure**, not
-skin contact. A fingertip pad spreads force too widely to reliably press
-the two conductive layers together, so most fingertip taps register
-nothing at all. Use a plastic stylus, pen cap, or fingernail edge.
-
-### Touch overlay patch (`patch-touch-overlay.sh`)
-
-`install.sh` runs this automatically; it's also safe to run standalone
-and to re-run (it detects an already-patched overlay).
-
-Argon's stock overlay sets `ti,pressure-max = [00 ff]` (255). The
-`ads7846` driver computes touch *resistance* and **silently discards**
-any sample above that ceiling -- the touch never becomes an input event,
-so no application-side tuning can recover it. A large share of normal
-taps on this panel exceed 255 and vanish. The script decompiles the
-overlay, raises the ceiling to 1500, and recompiles it, keeping a backup
-at `/boot/overlays/tft9341.dtbo.orig`.
-
-Requires a reboot. Verify with `sudo evtest /dev/input/event3` -- the
-`ABS_PRESSURE` Max should read 1500. To revert:
+After **Compatibility checks passed**, install.
 
 ```bash
-sudo cp /boot/overlays/tft9341.dtbo.orig /boot/overlays/tft9341.dtbo
+sudo bash install.sh fresh
+```
+
+Follow the prompts. Press Enter to use a displayed default. The default host is 127.0.0.1 for a local Pi-hole. Remote connections default to HTTPS with certificate verification. Use the configured Pi-hole web port. Password input stays hidden while you type. Save it locally by pressing Enter. Avoid sharing config.py.
+
+Coordinates are optional. Press Enter at latitude to skip weather and ISS lookups. If you enter them, use a negative longitude for locations west of Greenwich. Coordinates are sent to Open-Meteo and the g7vrd satellite pass service for those features. The wizard then asks for the local weather time zone and Fahrenheit or Celsius. You can edit /opt/argon-lcars/config.py later with sudo nano and restart the display with sudo systemctl restart argon-lcars.
+
+**Existing 2.9.** Leave the display service running. Run the preview first. If it passes, run the upgrade separately. Avoid touching Settings during the upgrade.
+
+```bash
+sudo bash install.sh upgrade --check
+```
+
+After a successful preview, run the installer.
+
+```bash
+sudo bash install.sh upgrade
+```
+
+The wizard is skipped. Your 2.9 config is migrated by changing the APP_VERSION value to 3.0. Saved Settings stay intact. App source customizations are retained in the backup.
+
+**Existing 3.0.** Run only the first command to inspect the installed files and display settings. Use the second command if you want to replace the application files and service with this package.
+
+```bash
+sudo bash install.sh repair --check
+```
+
+To apply the repair after reviewing the preview, run the following command.
+
+```bash
+sudo bash install.sh repair
+```
+
+Repair keeps the current config.py and saved Settings. A missing config can be regenerated when VERSION confirms 3.0. Invalid preferences or unrecognized hardware stop installation for review. The installer leaves an already correct overlay unchanged.
+
+### 4. Start and verify
+
+**If the output says STOP, leave the Pi powered on.** Save the message and review the problem. A failed setup does not call reboot.
+
+**If it says READY TO REBOOT**, the firmware changed. LCARS is enabled and will start on the next boot. Reboot only when ready.
+
+```bash
 sudo reboot
 ```
 
-### Touchscreen calibration
+SSH disconnects during reboot. Wait for the Zero to return and reconnect with your usual SSH command.
 
-Nothing to do here in 2.0 -- touch input is read directly via `evdev`
-with Argon's own factory calibration constants (`115, 3700, 3865, 155`,
-matching the values in Argon's own xorg calibration block) hardcoded
-into `TouchInputManager._transform()` in `main.py`. No `ts_calibrate`,
-no `pointercal` file, no environment variables to set.
-
-If touch ever feels off on your specific panel, the constants to adjust
-are right there in `_transform()` -- `evtest` against the raw
-`/dev/input/eventN` device (see Troubleshooting below) is the fastest
-way to see what raw values your taps are actually producing before
-tweaking them.
-
-## Backing Up Your SD Card First
-
-
-Before making any changes (uninstalling a previous display driver,
-disabling WiFi, etc.), it's worth cloning the SD card so you can always
-get back to exactly where you started. This clones it remotely over
-SSH from another computer on your network -- no need to pull the card.
-
-**1. Connect the Pi via Ethernet if you can** (not required, but faster
-than WiFi for a clone that can be tens of GB).
-
-**2. Confirm the SD card's device name on the Pi:**
+**If the installer reported a stable service**, skip the reboot. Either way, verify on the Zero once the service starts.
 
 ```bash
-ssh pi@<pi-ip-address>
-lsblk
+cd ~/argon-pod-lcars-3.0
+sudo bash install.sh verify
 ```
 
-It's almost always `/dev/mmcblk0` for the onboard SD slot. Confirm by
-capacity before proceeding.
+Look for **VERIFIED**. This checks the actual 320 × 240 SPI device, live GPIO and pressure range, the enabled systemd unit and its first completed frame. It does not send Pi-hole commands. During quiet hours, tap once to wake. Try one tap each on OPS, ENG and LOG. Check that ENG displays your query count. If you see a Red Alert, check the configured Pi-hole address, web port, TLS setting and password.
 
-**3. Run the clone from your other computer** (not the Pi):
+## Touchscreen fix
+
+On the test POD, Linux saw just 3 of 23 taps in two navigation checks. Swapping the entire display module had produced the same behavior. GPIO 17 goes low when the panel is pressed. The old configuration treated that signal as active-high.
+
+| Two seconds at idle | [Before](touch/before.txt) | [After](touch/after.txt) |
+| --- | ---: | ---: |
+| Pen flag | 0 | 1 |
+| Touch interrupts | 885 | 0 |
+| Touch SPI messages | 159 | 0 |
+
+The falling-edge interrupt, 1500 pressure ceiling and 60-ohm plate stayed the same during this comparison. These are event counts from one device, not CPU or memory benchmarks. The installer checks the hardware profile before correcting recognized overlays. No manual binary edit is required.
+
+### Hardware profile
+
+| Setting | NCC-1018 |
+|---|---|
+| Screen | 320 × 240, 16-bit RGB565, 640 bytes per row |
+| Display | SPI0 chip select 0, reset GPIO27, D/C GPIO22 |
+| Display file | overlay/NCC-1018.dtbo installed as /boot/firmware/overlays/tft9341.dtbo |
+| Boot parameters | dtparam=spi=on and dtoverlay=tft9341:rotate=270,swapxy=1 |
+| LCARS rotation | 0 degrees |
+| Touch controller | ADS7846 on SPI0 chip select 1 |
+| Pen | GPIO17 active-low, flag 1, falling-edge interrupt |
+| Pressure range | 0–1500 |
+| X plate | 60 ohms |
+| Application calibration | 115–3700 and 3865–155, axes swapped |
+| Buttons | BCM 16 previous, 20 dim, 21 brighten, 26 next |
+
+The boot file name is tft9341. The actual display node in this POD overlay declares ilitek,ili9340. The installer checks the kernel for fb_ili9340 and ads7846 and refuses unknown panels or conflicting boot settings. It keeps existing boot configuration lines and appends the missing display settings in an [all] section. Existing compatible overlays retain unrelated bytes. GPIO flags 0 or 1 and pressure ceilings 255 or 1500 are recognized. Neither a display-only firmware change nor a manual touch adjustment is needed on a correctly configured panel.
+
+The application selects the SPI framebuffer verified at startup, even if HDMI occupies fb0. The service checks the panel for up to 25 seconds before launch. If the screen stays blank after boot, use the status commands below. A kernel without the required modules needs a compatible Raspberry Pi OS kernel.
+
+## Recovery
+
+The standard app folder is /opt/argon-lcars. The installer keeps one root-only backup directory per operation under /opt/.argon-lcars-backups/. It saves the previous systemd unit, firmware configuration and overlay when present. It preserves the previous application folder during upgrades and repairs. The installer stops and disables the Argon button menu daemon if active or enabled. It records that state for recovery. Keep the printed backup path. APT-installed dependencies remain installed after undo.
+
+For startup problems, inspect these on the Zero over SSH. Keep private details out of shared logs.
 
 ```bash
-ssh pi@<pi-ip-address> "sudo dd if=/dev/mmcblk0 bs=4M status=progress | gzip -1 -" > pi_zero_backup_$(date +%Y%m%d).img.gz
+sudo systemctl status argon-lcars --no-pager
+sudo journalctl -u argon-lcars -b -n 35 --no-pager
 ```
 
-This reads the card byte-for-byte on the Pi, compresses it on the fly
-before it crosses the network, and lands it in a single `.img.gz` file
-locally. Expect anywhere from ~15 minutes to over an hour depending on
-card size and connection speed. It'll prompt for the Pi's sudo password
-interactively.
-
-**4. Verify the backup isn't corrupted:**
+To reverse the last completed full-package installation, run this command from your source directory.
 
 ```bash
-gzip -t pi_zero_backup_20260717.img.gz
+cd ~/argon-pod-lcars-3.0
+sudo bash install.sh undo
 ```
 
-No output means the file transferred cleanly.
+Undo uses the matching deployment record. On a fresh installation it removes the new app from service and retains it in the backup folder. On an upgrade or repair it restores the prior application and settings. If a boot file has changed independently, undo refuses to overwrite it. Reboot only when restoration succeeds and the tool asks for it. This tool cannot roll back installations performed by an older installer.
 
-**Note:** this clones a live, running system, so it's a
-"crash-consistent" snapshot rather than a perfectly atomic one -- like
-pulling power mid-operation. In practice this is fine for ext4's
-journaling to handle on restore, and not worth worrying about for a
-personal backup before a case migration.
+## Optional tests
 
-**To restore**, on a machine with a physical SD card reader:
+The following are separate tests. Run the one you need from the extracted folder. The two-hold signal check takes about 15 seconds. The navigation check asks for individual taps. The guided diagnostic measures three minutes of activity before the guided prompts. The overnight test records eight hours by default.
 
 ```bash
-gunzip -c pi_zero_backup_20260717.img.gz | sudo dd of=/dev/diskN bs=4M status=progress
+sudo /usr/bin/python3 -I -B touch/lcars-touch-signal.py
+sudo /usr/bin/python3 -I -B touch/lcars-touch-check.py
+/usr/bin/python3 -B lcars-diagnostics.py --guided
+/usr/bin/python3 -B lcars-diagnostics.py --overnight
 ```
 
-Replace `/dev/diskN` with the *new* card's actual device identifier
-(`diskutil list` on Mac, `lsblk` on Linux) -- double-check this before
-running it, since `dd` will overwrite whatever device you point it at.
+Run the two main diagnostic commands as your normal user. The touch tools require access to the input device. Private settings or process counters may be unavailable with that account. The touch folder also includes the original before and after readings and the standalone polarity utility for reference. The installer already handles both touchscreen corrections. The standalone utility's undo applies only to its own backup.
 
-## Troubleshooting
+## Scope of verification
 
+The bundled 2,305-byte overlay came directly from the working Zero. After repair, the original Pi reported no idle touch traffic during the two-second rest, one press and one release for each hold, and contact times of 1,692 and 2,676 ms. The owner confirmed reliable single taps. The new installer was exercised with temporary files and simulated hardware, package installation and service operations. A physical first boot from a newly imaged card remains to be verified.
 
-- **Blank/garbled screen**: try flipping `ROTATE_DEGREES` between `0`
-  and `180` in config.py, and confirm `/dev/fb0` exists (`ls -la
-  /dev/fb*`) -- if not, check `/boot/firmware/config.txt` against the
-  block in Prerequisites above; the Argon installer's known bug may
-  have dropped `dtoverlay=vc4-kms-v3d` or the `swapxy=1` flag.
-- **Touch doesn't register, or registers in the wrong place**: run
-  `sudo evtest /dev/input/eventN` (find the right N via `cat
-  /proc/bus/input/devices`, look for the ADS7846 entry) and touch a few
-  known spots -- clean, consistent X/Y/pressure readings mean the
-  hardware's fine and the issue is in `_transform()`'s calibration
-  constants; garbled/flooding/phantom readings point at a hardware
-  issue instead (reseat the header connection, check `dmesg | grep -i
-  ads7846` for SPI errors).
-- **Pi-hole screens all say N/A**: verify credentials with `curl -X POST
-  http://<PIHOLE_HOST>/api/auth -d '{"password":"..."}'` and check
-  `http://<PIHOLE_HOST>/api/docs` -- endpoint names have shifted slightly
-  between Pi-hole v6 point releases; adjust `data/pihole.py` to match.
-- **Engineering's sparkline says "NO HISTORY DATA"**: the `/api/history`
-  endpoint's exact response shape can vary by Pi-hole version; check
-  `/api/docs` and adjust `PiHoleClient.history()` if the field names
-  don't match.
-- **Tactical's disable button doesn't seem to do anything**: it calls
-  `POST /api/dns/blocking` with `{"blocking": false, "timer": 300}` --
-  same `/api/docs` caveat as above applies to `PiHoleClient.set_blocking()`.
-- **Yellow Alert's countdown always says "disabled indefinitely," even
-  right after using Tactical's button**: `blocking_status()` expects
-  `GET /api/dns/blocking` to echo back a `timer` field with seconds
-  remaining while a timer is running. If your Pi-hole version doesn't
-  return that field, check `/api/docs` and adjust
-  `PiHoleClient.blocking_status()` to match.
-- **COMMS says "NO QUERY DATA"**: `recent_queries()` reads
-  `GET /api/queries` -- same version-drift caveat as everything else
-  here. Check `/api/docs` for the current query-log shape (field names
-  for domain/client/status in particular) and adjust
-  `PiHoleClient.recent_queries()`.
-- **Engineering's "GRAVITY UPDATED" says N/A**: `gravity_last_update()`
-  reads `GET /api/info/database` looking for a `gravity_last_updated`
-  (or nested `gravity.last_update`) timestamp field. If your Pi-hole
-  doesn't expose it under either name, check `/api/docs` and adjust.
-- **Tactical's upstream DNS says N/A**: same caveat again --
-  `PiHoleClient.upstream_dns()` reads `/api/config/dns`, whose exact
-  nesting has moved around between Pi-hole v6 point releases.
-- **Yellow Alert fires right at startup**: expected for the first ~30s
-  before the first successful Pi-hole poll completes -- it genuinely
-  hasn't confirmed reachability yet.
-- **ISS pass says unavailable**: the free g7vrd API occasionally has
-  downtime; it'll just retry on the next refresh cycle.
-- **Logs**: `journalctl -u argon-lcars -f`
+## Credits and licensing
 
-## Testing off-Pi
+This is an unofficial fan project. It is independent of Paramount, CBS, Argon Forty, Pi-hole and Raspberry Pi. The interface is drawn in Pygame.
 
-
-Set `WINDOWED_DEV_MODE = True` in config.py and run `python3 main.py` on
-any desktop with pygame installed. Left/Right arrow keys stand in for
-buttons 1/4 (screen cycling), Up/Down arrows for buttons 3/2
-(brighten/dim), and mouse clicks on the sidebar pills simulate touch.
-
-## File layout
-
-
-```
-main.py            entry point / pygame loop / alerts / touch / carousel /
-                    settings / FramebufferWriter (raw /dev/fb0 writer,
-                    numpy-accelerated) / TouchInputManager (evdev, with
-                    Argon's factory calibration built in)
-config.py           all user-editable first-run defaults
-settings_store.py    persisted user_settings.json (sleep/wake, brightness, cycle time)
-lcars_theme.py       colors, fonts, LCARS drawing primitives, sparkline, shared frame
-weather_icons.py      geometric weather glyphs (sun/cloud/rain/snow/fog/thunder)
-buttons.py           GPIO button polling (prev/dim/bright/next)
-datahub.py           background refresh threads -> thread-safe snapshot
-data/
-  system_stats.py    CPU/RAM/disk/temp/uptime/IP/network throughput
-  pihole.py          Pi-hole v6 REST API client (stats, history, queries,
-                       blocking control, gravity update time)
-  weather.py          Open-Meteo current conditions + sunrise/sunset
-  iss.py              next ISS pass prediction
-  moon.py              offline moon-phase calculation
-screens/
-  ops.py, engineering.py, tactical.py, comms.py, astrometrics.py,
-  ships_log.py, settings.py, red_alert.py, yellow_alert.py
-install.sh            installer
-patch-touch-overlay.sh  raises ADS7846 pressure ceiling in Argon's overlay
-argon-lcars.service   systemd unit
-```
-
-## Changelog
-
-### v2.6
-
-
-- **Touch reliability.** Lowered the app-side pressure threshold and added
-  a fallback so a touch is never silently discarded when no sample clears
-  the filter. Added `patch-touch-overlay.sh` to raise the ADS7846
-  `pressure-max` ceiling, which was rejecting most taps at the kernel
-  level before they ever became input events.
-- **Pi-hole `versions()` null handling.** `.get(key, default)` only
-  defaults on a *missing* key — a present-but-null value fell through and
-  rendered as the literal string "None".
-- **Cold-boot retry.** The config poll now retries every 15s until all
-  version fields are populated, instead of caching a partial result for a
-  full 10-minute cycle when Pi-hole isn't ready yet at startup.
-
-### v2.5
-
-
-Performance pass -- no behavior, screen, or visual changes. All of this
-was measured, not guessed:
-
-- **Render only when something changed.** The event loop still runs at
-  `FPS` (20) so touch stays responsive, but the draw + framebuffer-write
-  pipeline now only fires when the output would actually differ: a data
-  update, an interaction, a screen switch, the clock's second rolling
-  over, or an alert mid-pulse. Since content changes about once per
-  second and the pipeline measured ~1.2ms/frame (likely 12-25ms on a
-  Pi Zero 2W), this was the dominant cost. **Measured 95% fewer renders
-  in normal operation, 90% during an active alert** (alerts still
-  animate correctly -- pulse phase is part of the change key).
-- **Pi-hole polling split by how fast things actually change.** The old
-  loop fired six API calls every 5 seconds, including `versions()`
-  (Core/FTL/Web strings that change monthly) and the top
-  blocked/allowed/client aggregates. Now: `summary()` + `blocking_status()`
-  stay at 5s (they drive the live counters and Yellow Alert), the top_*
-  calls moved to a new 30s loop (`REFRESH_TOPS`), and `versions()` moved
-  to the 600s config loop. **~72 API calls/minute down to ~26.**
-- **Static system values cached.** `boot_time`, `pi_model`, `cpu_count`,
-  and `hostname` were being re-read from `/proc` and the OS every 3
-  seconds despite being fixed for the process lifetime. Read once now.
-- **Brightness overlay cached.** A new 320x240 SRCALPHA surface was
-  allocated and filled every frame whenever brightness was below 100%.
-  Now allocated once and reused until brightness actually changes.
-- **`DataHub` gained a version counter** so the render loop can detect
-  "did any data change?" cheaply, without deep-comparing the state dict.
-  It only increments on genuine value changes, so repeated identical
-  writes don't trigger pointless redraws.
-
-### v2.1
-
-
-Field fixes found while running 2.0 on real hardware:
-
-- **`ROTATE_DEGREES` now defaults to 0.** 2.0 shipped with 180, which
-  rotated the image but not the touch coordinates -- the display came up
-  upside-down and taps registered on the opposite corner. The kernel
-  overlay (`rotate=270,swapxy=1`) already produces the correct
-  buttons-on-top orientation on its own.
-- **`FPS` raised from 8 to 20.** Touch events are only drained once per
-  frame, so the frame rate directly capped input latency (125ms worst
-  case at 8fps). The numpy framebuffer path added in 2.0 made the
-  higher rate affordable. Measured on-device afterward: CPU ~10%,
-  load ~2.3 on 4 cores.
-- **`data/iss.py` rewritten.** The original built a request URL with an
-  altitude segment the g7vrd API doesn't accept, so every ISS lookup
-  failed silently and the screen permanently showed "NO PASS DATA".
-  Also now tolerates both `start`/`startUTC` and
-  `max_elevation`/`maxElevation` field spellings, and derives duration
-  from start/end when the API omits it.
-- **Astrometrics guards against partial ISS data.** The rewritten
-  `iss.py` can return a pass dict with `start_local = None` (timestamp
-  present but unparseable), which would have crashed the render loop on
-  `.strftime()`. `max_elevation = None` now displays as `--` instead of
-  the literal string "None".
-- **COMMS client column truncates from the left.** For IP addresses the
-  last octet is the identifying part, so cutting the tail
-  (`192.168.86.…`) discarded exactly the useful information. Now shows
-  `….168.86.103` instead. New `fit_text_left()` helper in
-  `lcars_theme.py`.
-- Default coordinates updated.
-
-### v2.0
-
-
-Getting this running on Trixie required replacing two pieces that
-turned out to be broken on the newer OS/kernel:
-
-- **Display output**: SDL's `fbcon` driver stopped reliably grabbing
-  the framebuffer console on Trixie's kernel. 2.0 renders to an
-  off-screen surface and writes raw RGB565 bytes directly to
-  `/dev/fb0` instead (`FramebufferWriter` in `main.py`), bypassing SDL
-  for actual display output entirely. Confirmed on Trixie: the POD
-  display overlay lands on `/dev/fb0`, not `/dev/fb1` as earlier
-  Bookworm-era testing assumed.
-- **Touch input**: `SDL_MOUSEDRV=TSLIB` + `ts_calibrate` were similarly
-  unreliable on Trixie. 2.0 reads the touchscreen directly via `evdev`
-  (`TouchInputManager` in `main.py`) with Argon's own factory
-  calibration constants built in -- no `tslib`, no manual calibration
-  step required at all.
-- **FBCP is not needed and won't build on Trixie** -- it depends on the
-  deprecated DispmanX API, which Trixie's DRM/KMS-only graphics stack
-  doesn't have. This app never used FBCP (it always wrote directly to
-  the panel's own framebuffer), so this doesn't affect anything here,
-  but if you go looking at Argon's own `argonpod-config` menu, skip
-  that option.
-- **PADD is not used or needed** -- this app talks to Pi-hole's REST
-  API directly, not through Pi-hole's own terminal dashboard tool.
-
-## Disclaimer
-
-
-This is an unofficial, non-commercial fan project. LCARS and Star Trek
-are trademarks of Paramount/CBS; this project is not affiliated with or
-endorsed by them. All interface graphics are drawn programmatically from
-geometric primitives in pygame — no assets from the show are included.
-
-## License
-
-
-MIT — see [LICENSE](LICENSE). The license covers this project's own code;
-it does not grant any rights to the LCARS design language itself.
-
+The project's own code is released under the [MIT license](LICENSE). The bundled typefaces have their own notices for [Barlow Condensed](fonts/OFL-BarlowCondensed.txt) and [Bebas Neue](fonts/OFL-BebasNeue.txt). The POD device tree file in `overlay/` is a corrected hardware configuration from the working unit, based on the Argon POD display setup. No separate MIT license is asserted for that file.

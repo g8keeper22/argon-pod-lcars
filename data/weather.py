@@ -16,6 +16,8 @@ WEATHER_CODES = {
 
 
 def fetch():
+    if config.LATITUDE is None or config.LONGITUDE is None:
+        return None
     temp_unit = "fahrenheit" if config.WEATHER_UNITS == "imperial" else "celsius"
     wind_unit = "mph" if config.WEATHER_UNITS == "imperial" else "kmh"
     try:

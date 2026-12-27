@@ -1,191 +1,192 @@
-"""
-LCARS drawing toolkit -- colors, fonts, and the reusable frame every
-screen is drawn inside of (corner bracket + broken header bar + sidebar
-nav + content area), styled after the Galaxy-class (TNG-era) Okuda
-interface.
-"""
-import os
-import math
+"""NCC-1018. Shared 320×240 drawing and navigation geometry for Argon POD."""
+from functools import lru_cache
+from pathlib import Path
+
 import pygame
 
-# ---------------------------------------------------------------------------
-# Palette (classic LCARS)
-# ---------------------------------------------------------------------------
+REGISTRY = "NCC-1018"
 BLACK = (0, 0, 0)
-BG = (0, 0, 0)
-
-ORANGE = (255, 153, 0)
 PEACH = (255, 204, 153)
-TAN = (249, 200, 138)
-GOLD = (255, 204, 0)
-RED = (204, 51, 0)
-ALERT_RED = (255, 40, 40)
-BLUE = (153, 153, 204)
-PALE_BLUE = (153, 204, 255)
-LAVENDER = (204, 153, 255)
-PURPLE = (153, 102, 204)
-PINK = (255, 153, 153)
-TEAL = (0, 204, 184)
-WHITE = (255, 255, 255)
-GREY = (100, 100, 100)
-DARK_GREY = (40, 40, 40)
-
-STATUS_OK = (102, 255, 102)
-STATUS_WARN = (255, 204, 0)
-STATUS_BAD = (255, 51, 51)
-
-SIDEBAR_W = 66
-BAND_THICKNESS = 26    # uniform width of the LCARS band -- same for the
-                         # top bar and the vertical border, so the curve
-                         # connecting them is a constant-width sweep
-HEADER_H = BAND_THICKNESS
-BORDER_W = BAND_THICKNESS
-OUTER_R = 32              # outer curve radius -- the curve's influence is
-                            # confined to y < OUTER_R (see draw_lcars_corner's
-                            # clip), so this also sets how soon the sidebar
-                            # buttons can start without sitting on the sweep
-INNER_R = OUTER_R - BAND_THICKNESS  # inner curve radius, same center as outer
-NAV_TOP_GAP = 12
-
-_FONT_CANDIDATES = [
-    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-    "/usr/share/fonts/truetype/dejavu/DejaVuSansCondensed-Bold.ttf",
-]
+ORANGE = (255, 158, 73)
+LIGHT = (255, 221, 169)
+GOLD = (255, 184, 94)
+LAVENDER = (201, 154, 239)
+PERIWINKLE = (164, 166, 229)
+BLUE = (166, 201, 255)
+SALMON = (255, 147, 133)
+LILAC = (213, 190, 253)
+LEG = (52, 48, 68)
+BRIGHT = (255, 237, 207)
+AMBER = (255, 204, 72)
+SCARLET = (255, 65, 70)
+GREY = (125, 120, 157)
+SCREENS = ["OPS", "ENGINEERING", "TACTICAL", "COMMS", "ASTROMETRICS", "SHIP'S LOG"]
+_TITLES = dict(zip(SCREENS, ("OPERATIONS", *SCREENS[1:])))
+_TITLES["SETTINGS"] = "SETTINGS"
+_ACCENTS = dict(zip(_TITLES, (ORANGE, PEACH, LAVENDER, PERIWINKLE, BLUE, SALMON, PERIWINKLE)))
+_BUTTONS = ("OPS", "ENG", "TAC", "COM", "AST", "LOG")
+_PANELS = (PEACH, LILAC, SALMON, PERIWINKLE, LAVENDER, PEACH)
+_FONT_DIR = Path(__file__).resolve().parent / "fonts"
 
 
-def _load_font(size):
-    for path in _FONT_CANDIDATES:
-        if os.path.exists(path):
-            return pygame.font.Font(path, size)
-    return pygame.font.SysFont("sans", size, bold=True)
+@lru_cache(maxsize=24)
+def _font(size, mixed):
+    face = "BarlowCondensed-Bold.ttf" if mixed else "BebasNeue-Regular.ttf"
+    return pygame.font.Font(str(_FONT_DIR / face), size)
 
 
 class Fonts:
-    huge = None
-    big = None
-    med = None
-    small = None
-    tiny = None
-
-    @classmethod
-    def init(cls):
-        cls.huge = _load_font(26)
-        cls.big = _load_font(18)
-        cls.med = _load_font(14)
-        cls.small = _load_font(11)
-        cls.tiny = _load_font(9)
+    @staticmethod
+    def init():
+        pygame.font.init()
+        _frame.cache_clear()
+        _static_label.cache_clear()
+        _font.cache_clear()
+        _font(16, False)
+        _font(14, True)
 
 
-def text(surface, s, font, color, pos, align="left"):
-    img = font.render(s, True, color)
-    rect = img.get_rect()
-    if align == "left":
-        rect.topleft = pos
+def _render(value, size, color, max_w, mixed):
+    """Fit a field before rendering. Keep overlong data in its own column."""
+    size = max(8, int(round(size)))
+    font = _font(size, mixed)
+    if max_w is not None:
+        width = font.size(value)[0]
+        if width > max_w:
+            # Keep labels readable even for long hostnames and query data.
+            small = max(min(11, size), int(size * .8), int(size * max_w / width))
+            font = _font(small, mixed)
+            if font.size(value)[0] > max_w:
+                lo, hi = 0, len(value)
+                while lo < hi:
+                    mid = (lo + hi + 1) // 2
+                    if font.size(value[:mid] + "…")[0] <= max_w:
+                        lo = mid
+                    else:
+                        hi = mid - 1
+                value = value[:lo] + "…"
+    return font.render(value, True, color), font.get_ascent()
+
+
+# Only fixed display text enters this bounded cache, never the DNS feed.
+_static_label = lru_cache(maxsize=64)(_render)
+
+
+def label(surface, x, baseline_y, value, size, color, align="left", max_w=None,
+          mixed=False, cache=False):
+    """Position by baseline in native panel pixels. Separate user data and labels."""
+    value = str(value)[:180].replace("\x00", "").replace("\n", " ").replace("\r", " ")
+    if not value or (max_w is not None and max_w < 1):
+        return pygame.Rect(round(x), round(baseline_y), 0, 0)
+    make = _static_label if cache else _render
+    image, ascent = make(value, size, color, int(max_w) if max_w else None, mixed)
+    width = image.get_width()
+    if align == "center":
+        x -= width / 2
     elif align == "right":
-        rect.topright = pos
-    elif align == "center":
-        rect.midtop = pos
-    surface.blit(img, rect)
-    return rect
+        x -= width
+    return surface.blit(image, (round(x), round(baseline_y) - ascent))
 
 
-def pill(surface, rect, color):
-    """Fully rounded 'capsule' rectangle."""
-    x, y, w, h = rect
-    radius = h // 2
-    pygame.draw.rect(surface, color, rect, border_radius=radius)
+def fmt_clock(dt, twelve_hour, seconds=False):
+    if twelve_hour:
+        return dt.strftime("%I:%M:%S %p" if seconds else "%I:%M %p").lstrip("0")
+    return dt.strftime("%H:%M:%S" if seconds else "%H:%M")
 
 
-def elbow(surface, x, y, w, h, color, corner="tl"):
-    """A single rounded corner block (used by the red alert border, which
-    needs simple matching corners rather than the tapered bracket)."""
-    surf = pygame.Surface((w, h), pygame.SRCALPHA)
-    radius = min(w, h)
-    rect = pygame.Rect(0, 0, w * 2, h * 2)
-    if corner == "tl":
-        rect.topleft = (0, 0)
-    elif corner == "tr":
-        rect.topright = (w, 0)
-    elif corner == "bl":
-        rect.bottomleft = (0, h)
-    elif corner == "br":
-        rect.bottomright = (w, h)
-    pygame.draw.rect(surf, color, rect, border_radius=radius)
-    clipped = pygame.Surface((w, h), pygame.SRCALPHA)
-    clipped.blit(surf, (0, 0))
-    surface.blit(clipped, (x, y))
+def cap(surface, x, y, w, h, color, side="left"):
+    """Round one end while keeping the inside joint square."""
+    x, y, w, h = map(round, (x, y, w, h))
+    r = min(h, w) // 2
+    pygame.draw.rect(surface, color, (x, y, w, h), border_radius=r)
+    pygame.draw.rect(surface, color, (x + (r if side == "left" else 0), y, w - r, h))
 
 
-def draw_lcars_corner(surface, accent, top_w, thickness, screen_h, outer_r, inner_r):
-    """
-    An LCARS corner bracket, matching the reference: a uniform-width band
-    that sweeps from a horizontal bar into a vertical bar around ONE
-    shared center point. The outer edge is an arc of radius outer_r, the
-    inner edge is a concentric arc of radius inner_r = outer_r -
-    thickness, so the band width stays constant all the way through the
-    bend instead of two mismatched curves stitched together.
-    """
-    cx = cy = outer_r
-
-    # Straight extensions: top bar (right of the bend) and side bar
-    # (below the bend)
-    pygame.draw.rect(surface, accent, (0, 0, top_w, thickness))
-    pygame.draw.rect(surface, accent, (0, 0, thickness, screen_h))
-
-    # Everything below only affects the top-left corner square -- clip to
-    # it so the far side of these circles can't bleed out into the
-    # sidebar/content area as a stray ring.
-    old_clip = surface.get_clip()
-    surface.set_clip(pygame.Rect(0, 0, outer_r, outer_r))
-
-    pygame.draw.rect(surface, BLACK, (0, 0, outer_r, outer_r))
-    pygame.draw.circle(surface, accent, (cx, cy), outer_r)
-    if inner_r > 0:
-        pygame.draw.circle(surface, BLACK, (cx, cy), inner_r)
-
-    surface.set_clip(old_clip)
+def meter(surface, x, y, w, h, pct, color, blocks=20):
+    """Fill partial segments as well, so low loads remain visible."""
+    amount = min(w, max(0, round(w * (pct or 0) / 100)))
+    pygame.draw.rect(surface, (54, 48, 66), (x, y, w, h))
+    if amount:
+        pygame.draw.rect(surface, color, (x, y, amount, h))
+    for i in range(1, blocks):
+        pygame.draw.rect(surface, BLACK, (x + i * w // blocks, y, 1, h))
 
 
-def hbar(surface, rect, pct, color, bg=DARK_GREY):
-    """Horizontal LCARS-style meter bar. pct is 0-100."""
-    x, y, w, h = rect
-    pill(surface, rect, bg)
-    fill_w = max(int(w * max(0, min(100, pct)) / 100), h)
-    if pct > 0:
-        pill(surface, (x, y, fill_w, h), color)
+def nav_button_rects(screen_w, screen_h):
+    return [(name, pygame.Rect(4, 34 + 33 * i, 56, 30)) for i, name in enumerate(SCREENS)]
 
 
-def bar_color_for_pct(pct):
-    if pct < 60:
-        return STATUS_OK
-    if pct < 85:
-        return STATUS_WARN
-    return STATUS_BAD
+def content_rect_for(screen_w, screen_h):
+    return pygame.Rect(70, 31, 246, 188)
 
 
-def nav_button(surface, rect, color, label, active):
-    """Sidebar nav button: a short rounded rectangle, black text on
-    colored fill, inverted (colored text on white) when the screen it
-    points to is the one currently showing."""
-    x, y, w, h = rect
-    fill = WHITE if active else color
-    txt_color = color if active else BLACK
-    pygame.draw.rect(surface, fill, rect, border_radius=10)
-    img = Fonts.tiny.render(label, True, txt_color)
-    img_rect = img.get_rect(center=(x + w // 2, y + h // 2))
-    surface.blit(img, img_rect)
+def _quad(p, q, r):
+    """Sample just the elbow transitions when rebuilding the static frame."""
+    for i in range(1, 17):
+        t = i / 16
+        yield tuple(round((1-t)**2 * a + 2*(1-t)*t*b + t*t*d)
+                    for a, b, d in zip(p, q, r))
 
 
-def segmented_strip(surface, x, y, w, h, colors, gap=3):
-    """Decorative row of small color blocks -- handy for section dividers
-    within a screen body (not used in the header)."""
-    if not colors:
-        return
-    seg_w = (w - gap * (len(colors) - 1)) // len(colors)
-    cx = x
-    for c in colors:
-        pygame.draw.rect(surface, c, (cx, y, seg_w, h), border_radius=h // 3)
-        cx += seg_w + gap
+@lru_cache(maxsize=1)
+def _frame(active):
+    # Reuse the current frame between clock/data updates. Cache one, never six.
+    s = pygame.Surface((320, 240))
+    s.fill(BLACK)
+    accent = _ACCENTS[active]
+    pygame.draw.polygon(s, accent, [(4, 30), (4, 29),
+        *_quad((4, 29), (4, 4), (33, 4)), (98, 4), (98, 25), (72, 25),
+        *_quad((72, 25), (62, 25), (59, 30))])
+    label(s, 54, 26, "LCARS", 15, BLACK, "right", 42)
+    pygame.draw.rect(s, LAVENDER if accent == PERIWINKLE else PERIWINKLE, (102, 4, 12, 22))
+    pygame.draw.rect(s, accent, (117, 4, 116, 22))
+    label(s, 175, 23, _TITLES[active], 21 if active == "ASTROMETRICS" else 22, BLACK, "center", 110)
+    cap(s, 236, 4, 80, 22, PEACH, "right")
+    for i, (name, rect) in enumerate(nav_button_rects(320, 240)):
+        y = rect.y
+        chosen = active == name
+        color = BRIGHT if chosen else _PANELS[i]
+        if i == 5:
+            pygame.draw.polygon(s, color, [(4, 199), (59, 199), (59, 215),
+                *_quad((59, 215), (59, 227), (76, 227)), (118, 227), (118, 235),
+                (34, 235), *_quad((34, 235), (4, 235), (4, 209))])
+        else:
+            pygame.draw.rect(s, color, rect)
+        if chosen:
+            pygame.draw.polygon(s, BLACK, [(4, y+7), (13, y+15), (4, y+23)])
+        label(s, 16 if chosen else 9, y + 12, f"{i+1:02}", 12, BLACK)
+        label(s, 55, y + 26, _BUTTONS[i], 18, BLACK, "right", 36)
+    for x, w, color in [(122, 19, SALMON), (144, 42, PERIWINKLE), (249, 39, PEACH)]:
+        pygame.draw.rect(s, color, (x, 227, w, 9))
+    cap(s, 291, 227, 25, 9, accent, "right")
+    label(s, 218, 236, REGISTRY, 14, PEACH, "center", 57)
+    return s
+
+
+def draw_frame(surface, screen_w, screen_h, active_name, clock_str, alert=False):
+    surface.blit(_frame(active_name), (0, 0))
+    label(surface, 275, 21, clock_str, 16, BLACK, "center", 70)
+    return content_rect_for(screen_w, screen_h), _ACCENTS[active_name]
+
+
+def alert_frame(s, color, mid, shade, hi, pulsing):
+    """The outer rails pulse. Instructions and the action target stay steady."""
+    s.fill(BLACK)
+    rail = color if pulsing else shade
+    for right in (False, True):
+        x = 291 if right else 6
+        for y, h, col in ((63, 13, mid), (79, 9, shade), (91, 58, rail),
+                          (152, 9, shade), (164, 13, mid)):
+            pygame.draw.rect(s, col, (x, y, 23, h))
+        for lower in (False, True):
+            points = [(6, 59), (6, 37), *_quad((6, 37), (6, 6), (39, 6)),
+                      (97, 6), (97, 15), (52, 15),
+                      *_quad((52, 15), (28, 15), (28, 36)), (28, 59)]
+            pygame.draw.polygon(s, rail, [(319-i if right else i, 239-j if lower else j)
+                                         for i, j in points])
+            pygame.draw.rect(s, mid, (206 if right else 101, 224 if lower else 6, 13, 10))
+    label(s, 160, 17, REGISTRY, 16, hi, "center", 84, cache=True)
+    pygame.draw.rect(s, rail, (117, 224, 86, 10))
 
 
 def draw_moon_icon(surface, cx, cy, r, illum_pct, waxing,
@@ -217,257 +218,3 @@ def draw_moon_icon(surface, cx, cy, r, illum_pct, waxing,
     pygame.draw.circle(surface, GREY, (cx, cy), r, 1)
 
 
-def draw_gear_icon(surface, cx, cy, radius, fg_color, hole_color, teeth=8):
-    """Simple gear glyph: a body circle with small circular teeth bumped
-    around the edge, and a punched-out center hole (drawn in hole_color,
-    which should match whatever's behind the icon -- e.g. the button's
-    own fill -- so it reads as an actual hole rather than a dot)."""
-    tooth_r = max(2, radius // 3)
-    pygame.draw.circle(surface, fg_color, (cx, cy), radius)
-    for i in range(teeth):
-        angle = (2 * math.pi / teeth) * i
-        tx = cx + int(math.cos(angle) * radius)
-        ty = cy + int(math.sin(angle) * radius)
-        pygame.draw.circle(surface, fg_color, (tx, ty), tooth_r)
-    hole_r = max(2, radius // 2)
-    pygame.draw.circle(surface, hole_color, (cx, cy), hole_r)
-
-
-def draw_sparkline(surface, rect, values, color, fill_color=None, baseline_values=None, baseline_color=None):
-    """
-    LCARS-style sparkline: values scaled to fit rect, drawn as a filled
-    area + line. If baseline_values is given (same length as values),
-    it's drawn as a second line on top -- used on Engineering to show
-    blocked queries against total query volume.
-    """
-    x, y, w, h = rect
-    pygame.draw.rect(surface, DARK_GREY, rect, border_radius=3)
-    if not values or len(values) < 2:
-        text(surface, "NO HISTORY DATA", Fonts.tiny, GREY, (x + 6, y + h // 2 - 5))
-        return
-
-    vmax = max(values) or 1
-    n = len(values)
-    step = w / (n - 1)
-
-    def point(i, v):
-        px = x + int(i * step)
-        py = y + h - int((v / vmax) * (h - 4)) - 2
-        return px, py
-
-    pts = [point(i, v) for i, v in enumerate(values)]
-
-    if fill_color:
-        poly = [(x, y + h)] + pts + [(x + w, y + h)]
-        pygame.draw.polygon(surface, fill_color, poly)
-
-    pygame.draw.lines(surface, color, False, pts, 2)
-
-    if baseline_values and len(baseline_values) == n:
-        bpts = [point(i, v) for i, v in enumerate(baseline_values)]
-        pygame.draw.lines(surface, baseline_color or STATUS_BAD, False, bpts, 2)
-
-
-def fmt_clock(dt, twelve_hour, seconds=False):
-    """Formats a datetime as a time-of-day string honoring the
-    Settings panel's 12hr/24hr toggle -- the one place every screen
-    that shows a clock time (sunrise/sunset, ISS pass, query log,
-    Ship's Log boot time) should route through, so flipping the
-    toggle actually changes all of them consistently."""
-    if twelve_hour:
-        fmt = "%I:%M:%S %p" if seconds else "%I:%M%p"
-        return dt.strftime(fmt).lstrip("0")
-    fmt = "%H:%M:%S" if seconds else "%H:%M"
-    return dt.strftime(fmt)
-
-
-def fit_text(font, s, max_w):
-    """Truncates s with a trailing ellipsis so its rendered width fits
-    max_w, measured against actual font metrics rather than a fixed
-    character count -- used anywhere a value (like a domain name) could
-    be long enough to run into whatever's next to it."""
-    if font.size(s)[0] <= max_w:
-        return s
-    ellipsis = "\u2026"
-    lo, hi = 0, len(s)
-    while lo < hi:
-        mid = (lo + hi + 1) // 2
-        if font.size(s[:mid] + ellipsis)[0] <= max_w:
-            lo = mid
-        else:
-            hi = mid - 1
-    return (s[:lo] + ellipsis) if lo > 0 else ellipsis
-
-
-def fit_text_left(font, s, max_w):
-    """Like fit_text(), but drops characters from the START and puts the
-    ellipsis in front -- preserving the END of the string. For values
-    where the tail carries the identifying information (an IP's last
-    octet, say), trailing truncation throws away exactly the part you
-    need: '192.168.86.3' becoming '192.168.86...' tells you nothing,
-    while '...86.3' still identifies the device."""
-    if font.size(s)[0] <= max_w:
-        return s
-    ellipsis = "\u2026"
-    lo, hi = 0, len(s)
-    while lo < hi:
-        mid = (lo + hi + 1) // 2
-        # keep the LAST `mid` characters
-        if font.size(ellipsis + s[-mid:])[0] <= max_w:
-            lo = mid
-        else:
-            hi = mid - 1
-    return (ellipsis + s[-lo:]) if lo > 0 else ellipsis
-
-
-# Compound words that have no space/slash to break at but should still
-# wrap as real words rather than an arbitrary character cut.
-WORD_BREAK_HINTS = {
-    "THUNDERSTORM": "THUNDER STORM",
-}
-
-
-def wrap_two_lines(font, s, max_w):
-    """Wraps s onto up to two lines that each fit max_w, preferring to
-    break at a space or slash. Compound words with no natural break
-    point (like 'Thunderstorm') use WORD_BREAK_HINTS to split as real
-    words instead of falling back to a mid-word character cut."""
-    if font.size(s)[0] <= max_w:
-        return s, ""
-
-    hinted = s
-    for word, replacement in WORD_BREAK_HINTS.items():
-        hinted = hinted.replace(word, replacement)
-
-    break_points = [i + 1 for i, ch in enumerate(hinted) if ch in (" ", "/")]
-    best = None
-    for b in break_points:
-        candidate = hinted[:b].rstrip()
-        if font.size(candidate)[0] <= max_w:
-            best = b
-        else:
-            break
-
-    if best:
-        line1 = hinted[:best].rstrip()
-        rest = hinted[best:].lstrip()
-        return line1, fit_text(font, rest, max_w)
-
-    # No word/slash break fits -- last-resort character split (only hit
-    # for a genuinely unbroken long word with no hint registered)
-    for i in range(len(hinted) - 1, 0, -1):
-        if font.size(hinted[:i])[0] <= max_w:
-            return hinted[:i], fit_text(font, hinted[i:], max_w)
-    return hinted, ""
-
-
-# ---------------------------------------------------------------------------
-# Shared frame: corner bracket + broken header bar + sidebar nav. Returns
-# the content rect a screen module should draw its data into.
-# ---------------------------------------------------------------------------
-SCREENS = ["OPS", "ENGINEERING", "TACTICAL", "COMMS", "ASTROMETRICS", "SHIP'S LOG"]
-SCREEN_LABELS = {
-    "OPS": "OPS",
-    "ENGINEERING": "ENG",
-    "TACTICAL": "TAC",
-    "COMMS": "COM",
-    "ASTROMETRICS": "AST",
-    "SHIP'S LOG": "LOG",
-}
-SCREEN_COLORS = {
-    "OPS": ORANGE,
-    "ENGINEERING": GOLD,
-    "TACTICAL": PALE_BLUE,
-    "COMMS": PURPLE,
-    "ASTROMETRICS": LAVENDER,
-    "SHIP'S LOG": PEACH,
-    "SETTINGS": TEAL,   # not part of the normal SCREENS rotation, but
-                          # draw_frame looks up accent color by name --
-                          # this keys it to teal specifically.
-}
-
-# The curve's visual influence is confined to y < OUTER_R (see the clip
-# in draw_lcars_corner), so buttons can start as soon as that clears --
-# aligned with CONTENT_TOP so the sidebar and the text line up.
-NAV_START_Y = CONTENT_TOP = HEADER_H + 8
-NAV_X = BORDER_W + 6          # clear of the vertical border, no overlap
-NAV_W = SIDEBAR_W - NAV_X - 4
-
-
-def nav_button_rects(screen_w, screen_h):
-    """Returns [(screen_name, pygame.Rect), ...] for the 5 sidebar nav
-    buttons using the exact geometry draw_frame() paints them with --
-    shared so touchscreen hit-testing always matches what's on screen."""
-    y = NAV_START_Y
-    gap = 4
-    slot_h = (screen_h - y - 4 - gap * (len(SCREENS) - 1)) // len(SCREENS)
-    rects = []
-    for name in SCREENS:
-        rects.append((name, pygame.Rect(NAV_X, y, NAV_W, slot_h)))
-        y += slot_h + gap
-    return rects
-
-
-def _fit_title_font(label, max_w):
-    """Largest of the standard fonts whose rendered width fits max_w, so
-    a long screen name can never run into the clock."""
-    for font in (Fonts.big, Fonts.med, Fonts.small):
-        if font.size(label)[0] <= max_w:
-            return font
-    return Fonts.small
-
-
-def content_rect_for(screen_w, screen_h):
-    """Same content rect geometry draw_frame() computes, exposed
-    standalone so main.py can hit-test screen-specific touch targets
-    (like Tactical's action button) without needing to draw first."""
-    sb_w = SIDEBAR_W
-    content_top = CONTENT_TOP
-    return pygame.Rect(sb_w + 6, content_top, screen_w - sb_w - 16, screen_h - content_top - 6)
-
-
-def draw_frame(surface, screen_w, screen_h, active_name, clock_str, alert=False):
-    surface.fill(BLACK)
-    accent = ALERT_RED if alert else SCREEN_COLORS.get(active_name, ORANGE)
-    sb_w = SIDEBAR_W
-
-    # --- Corner bracket: one continuous shape, outer curve rounding the
-    # true top-left corner, inner curve smoothing the bar-width change ---
-    draw_lcars_corner(surface, accent, sb_w, HEADER_H, screen_h, OUTER_R, INNER_R)
-
-    # --- Header bar, broken around the title, flat all the way to the
-    # right edge of the screen (no end cap) ---
-    header_x = sb_w
-    header_right = screen_w
-    pad = 10
-    label = "RED ALERT" if alert else active_name
-
-    clock_surf = Fonts.small.render(clock_str, True, BLACK)
-    clock_w = clock_surf.get_width()
-
-    max_title_w = header_right - header_x - pad * 2 - clock_w - 16
-    title_font = _fit_title_font(label, max(max_title_w, 10))
-    title_surf = title_font.render(label, True, accent)
-    title_w = title_surf.get_width()
-
-    # Title sits directly on black, in the bar's own accent color
-    title_x = header_x + pad
-    surface.blit(title_surf, (title_x, (HEADER_H - title_surf.get_height()) // 2))
-
-    # Bar resumes after the title -- flat rectangle, no rounded cap,
-    # running straight to the screen edge
-    resume_x = title_x + title_w + pad
-    resume_w = header_right - resume_x
-    if resume_w > 4:
-        pygame.draw.rect(surface, accent, (resume_x, 0, resume_w, HEADER_H))
-        text(surface, clock_str, Fonts.small, BLACK,
-             (header_right - 8, (HEADER_H - Fonts.small.get_height()) // 2), align="right")
-
-    # --- Sidebar nav buttons (also the touch targets) ---
-    for name, rect in nav_button_rects(screen_w, screen_h):
-        color = SCREEN_COLORS[name]
-        is_active = name == active_name and not alert
-        nav_button(surface, rect, color, SCREEN_LABELS[name], is_active)
-
-    content_rect = content_rect_for(screen_w, screen_h)
-    return content_rect, accent
